@@ -1,0 +1,259 @@
+# Build, publish, and deploy the Agent Bridge relay.
+#
+# Required repository secrets for the deploy job:
+#   VPS_HOST, VPS_USER, VPS_SSH_KEY, VPS_KNOWN_HOSTS
+# Optional:
+#   VPS_SSH_PORT — defaults to 22
+#
+# Pin host keys with:
+#   ssh-keyscan -p <port> -H <host>
+# and store that output in VPS_KNOWN_HOSTS.
+#
+# Until those four secrets are set, verify and publish still run, and the
+# deploy job exits successfully with a skip message.
+#
+# The VPS compose file at /opt/apps/agent-bridge must use:
+#   image: ${RELAY_IMAGE}
+# so each deploy can roll the immutable sha-* tag.
+
+name: Deploy relay
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'packages/relay/**'
+      - 'packages/protocol/**'
+      - 'package.json'
+      - 'package-lock.json'
+      - '.github/workflows/deploy-relay.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-relay
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  IMAGE_NAME: ghcr.io/sadat97/agent-bridge-relay
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          # Matches packages/relay/Dockerfile (node:26-alpine).
+          node-version: '26'
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      # Relay tests need Postgres. Protocol, MLS, and bridge unit tests do not.
+      - name: Unit tests
+        run: >
+          npx vitest run
+          packages/protocol/test
+          packages/mls/test
+          packages/bridge/test
+          --exclude '**/*.integration.test.ts'
+
+  build-and-push:
+    needs: verify
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      short_sha: ${{ steps.image.outputs.short_sha }}
+      relay_image: ${{ steps.image.outputs.relay_image }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+
+      - name: Compute image tags
+        id: image
+        run: |
+          short_sha="${GITHUB_SHA::7}"
+          echo "short_sha=${short_sha}" >> "$GITHUB_OUTPUT"
+          echo "relay_image=${IMAGE_NAME}:sha-${short_sha}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build and push
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: packages/relay/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ env.IMAGE_NAME }}:latest
+            ${{ env.IMAGE_NAME }}:sha-${{ steps.image.outputs.short_sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    needs: build-and-push
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      # Secrets cannot be referenced in a job-level `if`. Check them here.
+      - name: Check deploy secrets
+        id: gate
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          if [ -z "$VPS_HOST" ] || [ -z "$VPS_USER" ] || [ -z "$VPS_SSH_KEY" ] || [ -z "$VPS_KNOWN_HOSTS" ]; then
+            echo "VPS_HOST, VPS_USER, VPS_SSH_KEY, and VPS_KNOWN_HOSTS are not configured yet; skipping deploy."
+            echo "Add those repository secrets (VPS_SSH_PORT is optional) to enable SSH deploy."
+            echo "Pin host keys with: ssh-keyscan -p <port> -H <host>"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Deploy over SSH
+        if: steps.gate.outputs.ready == 'true'
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_SSH_PORT: ${{ secrets.VPS_SSH_PORT }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_USER: ${{ github.actor }}
+          RELAY_IMAGE: ${{ needs.build-and-push.outputs.relay_image }}
+        run: |
+          set -euo pipefail
+
+          KEY_FILE="$HOME/.ssh/id_deploy"
+          KNOWN_HOSTS_FILE="$HOME/.ssh/agent_bridge_known_hosts"
+          trap 'rm -f "$KEY_FILE" "$KNOWN_HOSTS_FILE"' EXIT
+
+          port="${VPS_SSH_PORT:-22}"
+          umask 077
+          install -m 700 -d "$HOME/.ssh"
+          printf '%s\n' "$VPS_SSH_KEY" > "$KEY_FILE"
+          chmod 600 "$KEY_FILE"
+
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$KNOWN_HOSTS_FILE"
+          chmod 644 "$KNOWN_HOSTS_FILE"
+
+          ssh_opts=(
+            -i "$KEY_FILE"
+            -p "$port"
+            -o BatchMode=yes
+            -o IdentitiesOnly=yes
+            -o StrictHostKeyChecking=yes
+            -o UserKnownHostsFile="$KNOWN_HOSTS_FILE"
+          )
+          scp_opts=(
+            -i "$KEY_FILE"
+            -P "$port"
+            -o BatchMode=yes
+            -o IdentitiesOnly=yes
+            -o StrictHostKeyChecking=yes
+            -o UserKnownHostsFile="$KNOWN_HOSTS_FILE"
+          )
+
+          remote_script="${RUNNER_TEMP}/agent-bridge-deploy-relay.sh"
+          cat > "$remote_script" <<'EOF'
+          set -euo pipefail
+
+          IFS= read -r GHCR_USER
+          IFS= read -r GHCR_TOKEN
+          IFS= read -r RELAY_IMAGE
+
+          cleanup_remote() {
+            docker logout ghcr.io >/dev/null 2>&1 || true
+            rm -f /tmp/agent-bridge-deploy-relay.sh
+          }
+          trap cleanup_remote EXIT
+
+          printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
+
+          cd /opt/apps/agent-bridge
+          export RELAY_IMAGE
+          docker pull "$RELAY_IMAGE"
+          docker compose pull
+          docker logout ghcr.io
+          docker compose up -d
+
+          health_ok=false
+          for attempt in $(seq 1 20); do
+            code="$(curl -sS -o /tmp/agent-bridge-healthz.out -w '%{http_code}' --max-time 5 https://relay.saddev.tech/healthz || true)"
+            if [ "$code" = "200" ]; then
+              echo "Public health check passed: $(cat /tmp/agent-bridge-healthz.out)"
+              health_ok=true
+              break
+            fi
+            echo "Public health check attempt ${attempt} returned HTTP ${code}; retrying..."
+            sleep 3
+          done
+          rm -f /tmp/agent-bridge-healthz.out
+          if [ "$health_ok" != "true" ]; then
+            echo "https://relay.saddev.tech/healthz did not return 200"
+            docker compose ps || true
+            exit 1
+          fi
+
+          if ! docker inspect agent-bridge-relay >/dev/null 2>&1; then
+            echo "Container agent-bridge-relay is not present after deploy"
+            docker compose ps || true
+            exit 1
+          fi
+
+          running="$(docker inspect -f '{{.State.Running}}' agent-bridge-relay)"
+          if [ "$running" != "true" ]; then
+            echo "Container agent-bridge-relay is not running"
+            exit 1
+          fi
+
+          expected_id="$(docker image inspect -f '{{.Id}}' "$RELAY_IMAGE")"
+          running_id="$(docker inspect -f '{{.Image}}' agent-bridge-relay)"
+          running_ref="$(docker inspect -f '{{.Config.Image}}' agent-bridge-relay)"
+          if [ "$expected_id" != "$running_id" ]; then
+            echo "agent-bridge-relay is not running the newly deployed image"
+            echo "expected ${RELAY_IMAGE} (${expected_id})"
+            echo "running ${running_ref} (${running_id})"
+            exit 1
+          fi
+
+          docker exec agent-bridge-relay node -e 'fetch("http://127.0.0.1:8080/healthz").then(async (r) => { if (!r.ok) process.exit(1); process.stdout.write(await r.text()) }).catch(() => process.exit(1))'
+          echo
+          echo "Deployed ${RELAY_IMAGE} and verified agent-bridge-relay"
+          EOF
+
+          scp "${scp_opts[@]}" "$remote_script" "${VPS_USER}@${VPS_HOST}:/tmp/agent-bridge-deploy-relay.sh"
+
+          {
+            printf '%s\n' "$GHCR_USER"
+            printf '%s\n' "$GHCR_TOKEN"
+            printf '%s\n' "$RELAY_IMAGE"
+          } | ssh "${ssh_opts[@]}" "${VPS_USER}@${VPS_HOST}" 'bash /tmp/agent-bridge-deploy-relay.sh'
