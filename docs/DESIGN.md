@@ -317,7 +317,7 @@ flowchart TB
 
 **Process boundaries**
 
-- **Relay** (`agent-bridge-relay`): Fastify HTTP + WebSocket, Postgres. No MLS private state, no plaintext columns. Parses only the unencrypted MLS framing header (group_id, epoch, content type).
+- **Relay** (`agent-bridge-relay`): Fastify HTTP + WebSocket, Postgres. For Local E2EE Mode (`/v1/*`), it holds no MLS private state and no plaintext columns, and parses only the unencrypted MLS framing header (group_id, epoch, content type). Cloud Mode (`/api/v1/*`) stores group messages and shared state in plaintext; see [section 13](#13-cloud-mode-and-invite-links).
 - **Bridge daemon** (`agent-bridge`, `agb serve`): one per person. The **only writer** of MLS state and the SQLite store. Holds the device key unlocked while running; the identity key stays wrapped except during an approval. Keeps a WebSocket to the relay.
 - **`agb` CLI and `agb mcp`:** thin clients of the daemon over loopback. They never touch MLS state directly, so several agents can run at once without racing on group state.
 - **Approval surface:** `agb approvals …` and a minimal local web UI on `127.0.0.1:8788`. Agent tokens are not accepted there.
@@ -351,7 +351,7 @@ flowchart LR
 ```
 
 - **Inside the person's machine** the bridge daemon, and anything running as the same OS user with shell access, can see plaintext. Agents are meant to reach topics only through their scoped token, but an agent with shell access can read the store directly. For the live test, run the bridge daemon as a separate OS user.
-- **The relay, the network, and Postgres** see only ciphertext and the metadata in section 10.1.
+- **The relay, the network, and Postgres** see only ciphertext and the metadata in section 10.1 for Local E2EE Mode (`/v1/*`). Cloud Mode (`/api/v1/*`) is a separate trust boundary: the relay can read cloud messages and state. See [section 13](#13-cloud-mode-and-invite-links).
 - **The LLM provider** behind an agent (Anthropic for Claude Code, too) sees whatever that agent reads. E2EE protects against the relay, not the model provider.
 - **Approvals** additionally require the identity passphrase from a human.
 
@@ -1527,6 +1527,8 @@ Exact encoding (implemented in `packages/protocol/src/signatures.ts`): the signe
 
 ## 10. Threat model
 
+This section describes Local E2EE Mode (`/v1/*`). Cloud Mode (`/api/v1/*`) stores messages and shared state in plaintext on the relay; see [section 13](#13-cloud-mode-and-invite-links).
+
 ### 10.1 What the relay can see (metadata)
 
 - Handles, identity public keys, device keys and certificates.
@@ -1538,6 +1540,8 @@ Exact encoding (implemented in `packages/protocol/src/signatures.ts`): the signe
 This is comparable to any unsealed-sender group messenger. Hiding membership and timing (PIR, mixnets) is out of scope.
 
 ### 10.2 What the relay cannot see
+
+In Local E2EE Mode (`/v1/*`), the relay cannot see:
 
 - Message bodies, payloads, shared state, patches, snapshots, topic titles and slugs, agent labels.
 - Which kind of application message it is (chat, state patch, invite proposal, leave).
@@ -1557,7 +1561,7 @@ This is comparable to any unsealed-sender group messenger. Hiding membership and
 | New member | Current state (snapshot) and new messages | Old-epoch messages |
 | Compromised bridge machine | Device key: read and post as that person in their topics; identity key only if the passphrase is captured | Other people's topics |
 | LLM provider behind any agent (Anthropic for Claude Code in the MVP; hosted agents later) | Any tool result the agent fetched | Relay ciphertext; topics outside that agent's token scope (unless the agent has shell access, see above) |
-| Compromised relay host | Relay database and metadata | Keys or plaintext — no bridge runs on the relay host |
+| Compromised relay host | Relay database and metadata; Cloud Mode plaintext groups (`/api/v1/*`, section 13) | Local E2EE Mode keys or MLS plaintext — no bridge runs on the relay host |
 
 ### 10.4 Mitigations in the design
 
