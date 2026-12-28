@@ -231,6 +231,10 @@ async function deliverOne(ctx: RelayContext, row: CloudWebhookRow, event: Webhoo
       if (row.secret) {
         const digest = createHmac('sha256', row.secret).update(rawBody).digest('hex');
         headers['x-agent-bridge-signature'] = `sha256=${digest}`;
+        headers['x-hub-signature-256'] = `sha256=${digest}`;
+        const unixSeconds = Math.floor(Date.now() / 1000);
+        const v1 = createHmac('sha256', row.secret).update(`${unixSeconds}.${rawBody}`).digest('hex');
+        headers['x-agent-bridge-signature-v1'] = `t=${unixSeconds},v1=${v1}`;
       }
       const response = await postPinnedWebhook(
         target.url,
