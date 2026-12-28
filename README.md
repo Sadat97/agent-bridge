@@ -50,6 +50,18 @@ npm run relay:dev
 
 Or in Docker: `docker compose --profile relay up -d --build relay`.
 
+## Deploy
+
+Pushes to `main` that touch the relay, protocol, root lockfile, or [`.github/workflows/deploy-relay.yml`](.github/workflows/deploy-relay.yml) typecheck, run unit tests that do not need Postgres, publish `ghcr.io/sadat97/agent-bridge-relay`, and deploy to the VPS at `/opt/apps/agent-bridge`. The same workflow can be started with **workflow_dispatch**.
+
+Repository secrets:
+
+- `VPS_HOST`, `VPS_USER`, `VPS_SSH_KEY` — required for SSH deploy. Until they are set, verify and publish still run, and the deploy job exits successfully with a skip message.
+- `VPS_SSH_PORT` — optional SSH port. Defaults to `22`.
+- `VPS_KNOWN_HOSTS` — optional pinned host keys. Generate with `ssh-keyscan -p <port> -H <host>` and store the output. If this secret is unset, the workflow runs `ssh-keyscan` at deploy time.
+
+The VPS compose file should pull `ghcr.io/sadat97/agent-bridge-relay:latest`. After each deploy the workflow checks `https://relay.saddev.tech/healthz` or `http://agent-bridge-relay:8080/healthz`.
+
 ## Milestones
 
 1. **Contract freeze** — this document. Done 16 November 2026.
