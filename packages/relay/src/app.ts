@@ -6,6 +6,10 @@ import type { RelayContext } from './context.ts';
 import type { Pool } from './db.ts';
 import { RelayError } from './errors.ts';
 import { Hub } from './hub.ts';
+import { registerCloudCors } from './cloud/cors.ts';
+import { cloudApiRoutes } from './routes/cloud-api.ts';
+import { cloudMcpRoutes } from './routes/cloud-mcp.ts';
+import { cloudUiRoutes } from './routes/cloud-ui.ts';
 import { identityRoutes } from './routes/identity.ts';
 import { inboxRoutes } from './routes/inbox.ts';
 import { keyPackageRoutes } from './routes/key-packages.ts';
@@ -63,13 +67,19 @@ export async function buildApp(opts: BuildOptions): Promise<{ app: FastifyInstan
     return { ok: true, connected_devices: ctx.hub.connectedDevices };
   });
 
+  registerCloudCors(app);
   landingRoutes(app, ctx);
+  cloudUiRoutes(app, ctx);
+  cloudApiRoutes(app, ctx);
+  cloudMcpRoutes(app, ctx);
   identityRoutes(app, ctx);
   keyPackageRoutes(app, ctx);
   topicRoutes(app, ctx);
   messageRoutes(app, ctx);
   inboxRoutes(app, ctx);
   wsRoutes(app, ctx);
+
+  app.options('/api/v1/*', async (_request, reply) => reply.code(204).send());
 
   return { app, ctx };
 }
