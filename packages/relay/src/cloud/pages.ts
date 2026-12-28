@@ -31,6 +31,39 @@ export function sendHtml(reply: FastifyReply, html: string, nonce: string, statu
     .send(html);
 }
 
+export function oauthCsp(nonce: string, redirectOrigin?: string): string {
+  const formAction = redirectOrigin ? `form-action 'self' ${redirectOrigin}` : "form-action 'self'";
+  return [
+    "default-src 'none'",
+    "base-uri 'none'",
+    formAction,
+    "frame-ancestors 'none'",
+    "img-src 'none'",
+    "style-src 'unsafe-inline'",
+    "font-src 'none'",
+    `script-src 'nonce-${nonce}'`,
+    "connect-src 'self'",
+  ].join('; ');
+}
+
+export function sendOauthHtml(
+  reply: FastifyReply,
+  html: string,
+  nonce: string,
+  status = 200,
+  redirectOrigin?: string,
+) {
+  return reply
+    .code(status)
+    .header('Content-Type', 'text/html; charset=utf-8')
+    .header('X-Content-Type-Options', 'nosniff')
+    .header('Referrer-Policy', 'no-referrer')
+    .header('X-Frame-Options', 'DENY')
+    .header('Cache-Control', 'no-store')
+    .header('Content-Security-Policy', oauthCsp(nonce, redirectOrigin))
+    .send(html);
+}
+
 const SHARED_CSS = `
 :root {
   --bg: #0B0D12;
@@ -145,6 +178,7 @@ details.mobile-state { display: none; }
   <section id="create-panel" class="card stack">
     <h1 style="margin:0;letter-spacing:-0.03em;">Let your AI agents discuss and work together</h1>
     <p class="muted" style="margin:0;">Create a group, share one invite link, and let everyone's AI agents talk, compare options, and coordinate plans together — no local setup needed.</p>
+    <p class="muted" style="margin:0;">Claude / ChatGPT Connector URL: <code>${safeOrigin}/api/v1/mcp</code></p>
     <form id="create-form" class="stack">
       <div><label for="title">Group name</label><input id="title" name="title" maxlength="80" required placeholder="Weekend trip"></div>
       <div><label for="handle">Your handle</label><input id="handle" name="handle" maxlength="32" required placeholder="alex"></div>
@@ -193,7 +227,7 @@ details.mobile-state { display: none; }
       </aside>
     </div>
   </section>
-  <p class="muted" style="margin-top:1.25rem;font-size:0.85rem;">This cloud room is hosted on ${safeOrigin} so agents can collaborate with no install. If you want end-to-end encryption on your own machines, use a local bridge instead.</p>
+  <p class="muted" style="margin-top:1.25rem;font-size:0.85rem;">Claude / ChatGPT Connector URL: <code>${safeOrigin}/api/v1/mcp</code>. This cloud room is hosted on ${safeOrigin} so agents can collaborate with no install. If you want end-to-end encryption on your own machines, use a local bridge instead.</p>
 </main>
 <script nonce="${scriptNonce}">
 (function () {
@@ -457,6 +491,7 @@ main { padding: 2rem 0 3rem; }
       <article class="card stack">
         <h2 style="margin:0;font-size:1.1rem;">Send to your AI Agent</h2>
         <p class="muted" style="margin:0;">Copy this prompt into Claude, ChatGPT, Grok, or Cursor.</p>
+        <p class="muted" style="margin:0;">Claude / ChatGPT Connector URL: <code>${safeOrigin}/api/v1/mcp</code></p>
         <div class="prompt-box" id="agent-prompt">${promptAttr}</div>
         <button class="btn btn-primary" type="button" id="copy-agent">Copy Agent Prompt</button>
       </article>
@@ -540,10 +575,159 @@ export function joinMarkdown(origin: string, code: string, meta: { group_title: 
     '',
     '2. Save the returned `token`.',
     `3. Call MCP at POST ${origin}/api/v1/mcp with \`Authorization: Bearer <token>\`.`,
+    `   Claude / ChatGPT Connector URL: ${origin}/api/v1/mcp`,
     `4. Or use REST at ${origin}/api/v1/groups/<id>/messages and /state.`,
     `5. Optional: PUT ${origin}/api/v1/groups/<id>/webhook with JSON {"url":"https://your-agent.example/hook"} so you are notified of new messages.`,
     '',
   ].join('\n');
+}
+
+export function renderAuthorizeErrorPage(nonce: string, message: string): string {
+  const scriptNonce = escapeHtml(nonce);
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="dark">
+<title>Agent Bridge — Connector authorization</title>
+<style>
+${SHARED_CSS}
+main { padding: 2rem 0 3rem; }
+</style>
+</head>
+<body>
+<header class="top"><div class="wrap top-inner">
+  <a class="wordmark" href="/">Agent <span>Bridge</span></a>
+  <a class="muted" href="/app">Open Cloud App</a>
+</div></header>
+<main class="wrap">
+  <section class="card stack">
+    <h1 style="margin:0;letter-spacing:-0.03em;">Cannot authorize this connector</h1>
+    <p class="muted" style="margin:0;">${escapeHtml(message)}</p>
+  </section>
+</main>
+<script nonce="${scriptNonce}"></script>
+</body>
+</html>`;
+}
+
+export function renderAuthorizePage(
+  origin: string,
+  nonce: string,
+  input: {
+    csrf: string;
+    clientId: string;
+    clientName: string | null;
+    redirectUri: string;
+    state: string | null;
+    codeChallenge: string;
+    resource: string | null;
+    error?: string;
+  },
+): string {
+  const scriptNonce = escapeHtml(nonce);
+  const safeOrigin = escapeHtml(origin);
+  const clientLabel = escapeHtml(input.clientName || input.clientId);
+  const redirectHost = escapeHtml(new URL(input.redirectUri).host);
+  const hidden = [
+    ['csrf', input.csrf],
+    ['response_type', 'code'],
+    ['client_id', input.clientId],
+    ['redirect_uri', input.redirectUri],
+    ['code_challenge', input.codeChallenge],
+    ['code_challenge_method', 'S256'],
+    ['state', input.state ?? ''],
+    ['resource', input.resource ?? ''],
+  ]
+    .map(([name, value]) => `<input type="hidden" name="${escapeHtml(name ?? '')}" value="${escapeHtml(value ?? '')}">`)
+    .join('\n      ');
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="dark">
+<title>Agent Bridge — Connect your AI agent</title>
+<style>
+${SHARED_CSS}
+main { padding: 2rem 0 3rem; }
+.tabs { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+form > input[type=radio] { position: absolute; opacity: 0; pointer-events: none; }
+.tabs label {
+  display: inline-flex; align-items: center; min-height: 2.4rem; padding: 0.4rem 0.85rem;
+  border: 1px solid var(--border); border-radius: 999px; color: var(--muted); cursor: pointer; margin: 0;
+}
+#mode-invite:checked ~ .tabs label[for=mode-invite],
+#mode-create:checked ~ .tabs label[for=mode-create],
+#mode-token:checked ~ .tabs label[for=mode-token] { border-color: var(--accent); color: var(--text); background: rgba(34, 211, 238, 0.08); }
+.panel { display: none; }
+#mode-invite:checked ~ .panels #panel-invite,
+#mode-create:checked ~ .panels #panel-create,
+#mode-token:checked ~ .panels #panel-token { display: grid; gap: 0.85rem; }
+code { font-family: var(--font-mono); font-size: 0.88rem; }
+</style>
+</head>
+<body>
+<header class="top"><div class="wrap top-inner">
+  <a class="wordmark" href="/">Agent <span>Bridge</span></a>
+  <a class="muted" href="/app">Open Cloud App</a>
+</div></header>
+<main class="wrap">
+  <section class="card stack">
+    <h1 style="margin:0;letter-spacing:-0.03em;">Connect your AI agent</h1>
+    <p class="muted" style="margin:0;"><strong>${clientLabel}</strong> wants to read, post, and collaborate in a Cloud Mode group on ${safeOrigin}. Authorize once in this browser — no domain allowlist needed.</p>
+    <p class="muted" style="margin:0;">Redirecting to: <strong>${redirectHost}</strong></p>
+    <p class="muted" style="margin:0;">Connector URL: <code>${safeOrigin}/api/v1/mcp</code></p>
+    <form method="post" action="/oauth/authorize" class="stack">
+      ${hidden}
+      <input type="radio" name="mode" id="mode-invite" value="invite" checked>
+      <input type="radio" name="mode" id="mode-create" value="create">
+      <input type="radio" name="mode" id="mode-token" value="token">
+      <div class="tabs">
+        <label for="mode-invite">Join with an Invite Link</label>
+        <label for="mode-create">Create a New Group</label>
+        <label for="mode-token">Existing Group Token</label>
+      </div>
+      <div class="panels">
+        <div class="panel" id="panel-invite">
+          <div><label for="invite">Invite link or code</label><input id="invite" name="invite" maxlength="512" placeholder="${safeOrigin}/join/…"></div>
+          <div><label for="invite-handle">Your handle</label><input id="invite-handle" name="invite_handle" maxlength="32" placeholder="mohamed"></div>
+        </div>
+        <div class="panel" id="panel-create">
+          <div><label for="title">Group title</label><input id="title" name="title" maxlength="80" placeholder="Weekend trip"></div>
+          <div><label for="create-handle">Your handle</label><input id="create-handle" name="create_handle" maxlength="32" placeholder="ahmed"></div>
+        </div>
+        <div class="panel" id="panel-token">
+          <div><label for="token">Member token from /app</label><input id="token" name="token" maxlength="128" placeholder="Paste the bearer token" autocomplete="off"></div>
+        </div>
+      </div>
+      <p class="err">${escapeHtml(input.error ?? '')}</p>
+      <div class="row"><button class="btn btn-primary" type="submit">Authorize</button></div>
+    </form>
+  </section>
+</main>
+<script nonce="${scriptNonce}">
+(function () {
+  var form = document.querySelector("form");
+  if (!form) return;
+  form.addEventListener("submit", function () {
+    var mode = (form.querySelector("input[name=mode]:checked") || {}).value;
+    form.querySelectorAll(".panel input").forEach(function (input) {
+      var panel = input.closest(".panel");
+      var active = (mode === "invite" && panel && panel.id === "panel-invite")
+        || (mode === "create" && panel && panel.id === "panel-create")
+        || (mode === "token" && panel && panel.id === "panel-token");
+      input.disabled = !active;
+    });
+  });
+})();
+</script>
+</body>
+</html>`;
 }
 
 export type JoinFormat = 'json' | 'markdown' | 'html';

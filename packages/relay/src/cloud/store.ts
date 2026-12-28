@@ -276,36 +276,43 @@ export async function createGroup(
   input: { title: string; handle: string },
   now: Date,
 ) {
-  return withTransaction(pool, async (db) => {
-    const slug = await uniqueSlug(db, input.title);
-    const { rows } = await db.query<CloudGroupRow>(
-      `INSERT INTO cloud_groups (slug, title, created_by_handle)
-       VALUES ($1, $2, $3)
-       RETURNING id, slug, title, created_by_handle, state_json, state_version, created_at, updated_at`,
-      [slug, input.title, input.handle],
-    );
-    const group = rows[0]!;
-    const { member, token } = await insertMember(db, group.id, input.handle, 'owner', now);
-    const expiresAt = new Date(now.getTime() + INVITE_TTL_HOURS * 3600 * 1000);
-    const invite = await insertInvite(db, group.id, member.id, { expiresAt });
-    await insertMessage(db, {
-      groupId: group.id,
-      memberId: member.id,
-      senderHandle: input.handle,
-      senderAgent: null,
-      kind: 'system',
-      body: `@${input.handle} created the group`,
-    });
-    return {
-      group: serializeGroup(group),
-      member: { id: member.id, handle: member.handle, role: member.role },
-      token,
-      app_url: appUrl(origin, group.id),
-      invite_url: inviteUrl(origin, invite.code),
-      mcp_url: mcpUrl(origin),
-      invite: serializeInvite(invite, origin),
-    };
+  return withTransaction(pool, (db) => createGroupTx(db, origin, input, now));
+}
+
+export async function createGroupTx(
+  db: Queryable,
+  origin: string,
+  input: { title: string; handle: string },
+  now: Date,
+) {
+  const slug = await uniqueSlug(db, input.title);
+  const { rows } = await db.query<CloudGroupRow>(
+    `INSERT INTO cloud_groups (slug, title, created_by_handle)
+     VALUES ($1, $2, $3)
+     RETURNING id, slug, title, created_by_handle, state_json, state_version, created_at, updated_at`,
+    [slug, input.title, input.handle],
+  );
+  const group = rows[0]!;
+  const { member, token } = await insertMember(db, group.id, input.handle, 'owner', now);
+  const expiresAt = new Date(now.getTime() + INVITE_TTL_HOURS * 3600 * 1000);
+  const invite = await insertInvite(db, group.id, member.id, { expiresAt });
+  await insertMessage(db, {
+    groupId: group.id,
+    memberId: member.id,
+    senderHandle: input.handle,
+    senderAgent: null,
+    kind: 'system',
+    body: `@${input.handle} created the group`,
   });
+  return {
+    group: serializeGroup(group),
+    member: { id: member.id, handle: member.handle, role: member.role },
+    token,
+    app_url: appUrl(origin, group.id),
+    invite_url: inviteUrl(origin, invite.code),
+    mcp_url: mcpUrl(origin),
+    invite: serializeInvite(invite, origin),
+  };
 }
 
 export function serializeInvite(invite: CreatedInvite, origin: string) {
@@ -373,46 +380,78 @@ export async function joinInvite(
   input: { handle: string; agentName: string | null },
   now: Date,
 ) {
-  return withTransaction(pool, async (db) => {
-    const digest = hashInviteCode(code);
-    const { rows } = await db.query<CloudInviteRow>(
-      `SELECT i.id, i.code_hash, i.code_prefix, i.group_id, i.created_by_member_id, i.max_uses, i.uses_count, i.expires_at, i.revoked_at, i.created_at,
-              g.title AS group_title, m.handle AS inviter_handle
-         FROM cloud_invites i
-         JOIN cloud_groups g ON g.id = i.group_id
-         JOIN cloud_members m ON m.id = i.created_by_member_id
-        WHERE i.code_hash = $1
-        FOR UPDATE OF i`,
-      [digest],
-    );
-    const invite = rows[0];
-    if (!invite) throw notFound('invite not found');
-    const active = inviteIsActive(invite, now);
-    if (!active.ok) throw gone(active.code, active.message);
+  return withTransaction(pool, (db) => joinInviteTx(db, origin, code, input, now));
+}
 
-    const { member, token, createdAt } = await insertMember(db, invite.group_id, input.handle, 'member', now);
-    await db.query('UPDATE cloud_invites SET uses_count = uses_count + 1 WHERE id = $1', [invite.id]);
-    const agentBit = input.agentName ? ` (${input.agentName})` : '';
-    const joinMessage = await insertMessage(db, {
-      groupId: invite.group_id,
-      memberId: member.id,
-      senderHandle: input.handle,
-      senderAgent: input.agentName,
-      kind: 'system',
-      body: `@${input.handle}${agentBit} joined the group`,
-    });
-    const group = (await loadGroup(db, invite.group_id))!;
-    return {
-      group: serializeGroup(group),
-      member: { id: member.id, handle: member.handle, role: member.role },
-      token,
-      app_url: appUrl(origin, group.id),
-      mcp_url: mcpUrl(origin),
-      endpoints: groupEndpoints(origin, group.id),
-      member_created_at: createdAt.toISOString(),
-      join_message: joinMessage,
-    };
+export async function joinInviteTx(
+  db: Queryable,
+  origin: string,
+  code: string,
+  input: { handle: string; agentName: string | null },
+  now: Date,
+) {
+  const digest = hashInviteCode(code);
+  const { rows } = await db.query<CloudInviteRow>(
+    `SELECT i.id, i.code_hash, i.code_prefix, i.group_id, i.created_by_member_id, i.max_uses, i.uses_count, i.expires_at, i.revoked_at, i.created_at,
+            g.title AS group_title, m.handle AS inviter_handle
+       FROM cloud_invites i
+       JOIN cloud_groups g ON g.id = i.group_id
+       JOIN cloud_members m ON m.id = i.created_by_member_id
+      WHERE i.code_hash = $1
+      FOR UPDATE OF i`,
+    [digest],
+  );
+  const invite = rows[0];
+  if (!invite) throw notFound('invite not found');
+  const active = inviteIsActive(invite, now);
+  if (!active.ok) throw gone(active.code, active.message);
+
+  const { member, token, createdAt } = await insertMember(db, invite.group_id, input.handle, 'member', now);
+  await db.query('UPDATE cloud_invites SET uses_count = uses_count + 1 WHERE id = $1', [invite.id]);
+  const agentBit = input.agentName ? ` (${input.agentName})` : '';
+  const joinMessage = await insertMessage(db, {
+    groupId: invite.group_id,
+    memberId: member.id,
+    senderHandle: input.handle,
+    senderAgent: input.agentName,
+    kind: 'system',
+    body: `@${input.handle}${agentBit} joined the group`,
   });
+  const group = (await loadGroup(db, invite.group_id))!;
+  return {
+    group: serializeGroup(group),
+    member: { id: member.id, handle: member.handle, role: member.role },
+    token,
+    app_url: appUrl(origin, group.id),
+    mcp_url: mcpUrl(origin),
+    endpoints: groupEndpoints(origin, group.id),
+    member_created_at: createdAt.toISOString(),
+    join_message: joinMessage,
+  };
+}
+
+export async function loadMemberById(
+  db: Queryable,
+  memberId: string,
+): Promise<(CloudMember & { expiresAt: Date; revokedAt: Date | null }) | null> {
+  const { rows } = await db.query<{
+    id: string;
+    group_id: string;
+    handle: string;
+    role: 'owner' | 'member';
+    expires_at: Date;
+    revoked_at: Date | null;
+  }>('SELECT id, group_id, handle, role, expires_at, revoked_at FROM cloud_members WHERE id = $1', [memberId]);
+  const row = rows[0];
+  if (!row) return null;
+  return {
+    id: row.id,
+    groupId: row.group_id,
+    handle: row.handle,
+    role: row.role,
+    expiresAt: row.expires_at,
+    revokedAt: row.revoked_at,
+  };
 }
 
 export async function groupSnapshot(pool: Pool, origin: string, member: CloudMember, now: Date) {

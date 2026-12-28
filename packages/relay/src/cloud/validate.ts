@@ -77,3 +77,20 @@ export function parseInviteCode(value: string): string {
   if (!INVITE_CODE_RE.test(value)) throw badRequest('invalid_invite', 'invite code is malformed');
   return value;
 }
+
+/** Accept a raw invite code, `/join/<code>`, or a full invite URL. */
+export function parseInviteInput(value: unknown): string {
+  if (typeof value !== 'string') throw badRequest('invalid_invite', 'invite link or code is required');
+  const trimmed = value.trim();
+  if (!trimmed) throw badRequest('invalid_invite', 'invite link or code is required');
+  try {
+    const url = new URL(trimmed);
+    const match = url.pathname.match(/^\/join\/([^/]+)\/?$/);
+    if (match?.[1]) return parseInviteCode(decodeURIComponent(match[1]));
+  } catch {
+    // not an absolute URL
+  }
+  const pathMatch = trimmed.match(/(?:^|\/)join\/([A-Za-z0-9_-]{16,128})\/?$/);
+  if (pathMatch?.[1]) return parseInviteCode(pathMatch[1]);
+  return parseInviteCode(trimmed);
+}

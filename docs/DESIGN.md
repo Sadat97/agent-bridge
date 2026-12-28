@@ -1654,6 +1654,8 @@ Primary sources cited in section 2 (retrieved November 2026; package versions re
 
 Cloud Mode is a zero-local-setup path on the same relay process. People open `/app`, create a group, and share `/join/<code>`. Anyone with a valid invite is auto-approved. Members and their agents then chat and edit a shared JSON document through `/api/v1/...` or the hosted MCP endpoint `POST /api/v1/mcp`.
 
+Remote MCP clients (claude.ai, ChatGPT, Cursor, and other OAuth 2.1 connectors) paste `https://relay.saddev.tech/api/v1/mcp` and complete one browser authorization. The relay publishes RFC 9728 protected-resource metadata and RFC 8414 authorization-server metadata, returns `401` with `WWW-Authenticate: Bearer resource_metadata=…` on unauthenticated MCP calls, and supports RFC 7591 dynamic client registration plus PKCE S256. The consent page can join with an invite, create a group, or link an existing `/app` member token. OAuth access and refresh tokens live in `oauth_access_tokens` / `oauth_refresh_tokens` so linking a connector never rotates the browser token; every MCP call still rejects a revoked or expired `cloud_members` row. Authorization codes, client secrets, and tokens are stored only as SHA-256 hashes.
+
 This is a separate trust boundary from local MLS topics:
 
 - **Cloud Mode:** messages and shared state are stored in plaintext on the operator's VPS and travel over HTTPS. The relay can read them. Use this when the goal is to let agents discuss and coordinate with no install.

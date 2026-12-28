@@ -1,5 +1,6 @@
-import type { FastifyInstance } from 'fastify';
-import { authenticateCloudMember } from '../cloud/auth.ts';
+import type { FastifyInstance, FastifyReply } from 'fastify';
+import { authenticateCloudMcp } from '../cloud/auth.ts';
+import { wwwAuthenticateHeader } from '../cloud/oauth.ts';
 import { isPatch, isPlainObject } from '../cloud/json.ts';
 import { groupSnapshot, listMessages, postMessage, readState, updateState } from '../cloud/store.ts';
 import {
@@ -111,13 +112,34 @@ function rpcError(id: unknown, code: number, message: string, data?: unknown) {
   return { jsonrpc: '2.0', id: id ?? null, error: { code, message, ...(data !== undefined ? { data } : {}) } };
 }
 
+function sendMcpUnauthorized(reply: FastifyReply, ctx: RelayContext, err: RelayError) {
+  return reply
+    .code(err.statusCode)
+    .header('WWW-Authenticate', wwwAuthenticateHeader(ctx.config.origin))
+    .send({ error: err.code, message: err.message });
+}
+
 export function cloudMcpRoutes(app: FastifyInstance, ctx: RelayContext): void {
+  app.get('/api/v1/mcp', async (request, reply) => {
+    try {
+      await authenticateCloudMcp(ctx, request);
+    } catch (err) {
+      if (err instanceof RelayError) return sendMcpUnauthorized(reply, ctx, err);
+      throw err;
+    }
+    return reply.code(405).header('Allow', 'POST').send({
+      error: 'method_not_allowed',
+      message: 'this MCP endpoint accepts JSON-RPC over POST',
+    });
+  });
+
   app.post('/api/v1/mcp', async (request, reply) => {
     let member;
     try {
-      member = await authenticateCloudMember(ctx, request);
+      member = await authenticateCloudMcp(ctx, request);
     } catch (err) {
       if (err instanceof RelayError) {
+        if (err.statusCode === 401) return sendMcpUnauthorized(reply, ctx, err);
         return reply.code(err.statusCode).send({ error: err.code, message: err.message });
       }
       throw err;
