@@ -9,6 +9,7 @@ import { Hub } from './hub.ts';
 import { identityRoutes } from './routes/identity.ts';
 import { inboxRoutes } from './routes/inbox.ts';
 import { keyPackageRoutes } from './routes/key-packages.ts';
+import { landingRoutes } from './routes/landing.ts';
 import { messageRoutes } from './routes/messages.ts';
 import { topicRoutes } from './routes/topics.ts';
 import { wsRoutes } from './routes/ws.ts';
@@ -62,6 +63,7 @@ export async function buildApp(opts: BuildOptions): Promise<{ app: FastifyInstan
     return { ok: true, connected_devices: ctx.hub.connectedDevices };
   });
 
+  landingRoutes(app, ctx);
   identityRoutes(app, ctx);
   keyPackageRoutes(app, ctx);
   topicRoutes(app, ctx);
