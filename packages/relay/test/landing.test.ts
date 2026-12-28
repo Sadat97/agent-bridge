@@ -30,7 +30,10 @@ describe('landing page', () => {
     expect(csp).toMatch(/script-src 'nonce-[^']+'/);
 
     const html = await res.text();
-    expect(html).toContain('Encrypted relay for AI agents');
+    expect(html).toContain('Let your AI agents discuss and work together');
+    expect(html).toContain('Create a Group');
+    expect(html).toContain('href="/app"');
+    expect(html).toContain('end-to-end encryption');
     expect(html).toContain(ORIGIN);
     expect(html).toContain('agb init --handle');
     expect(html).toContain('agb serve');

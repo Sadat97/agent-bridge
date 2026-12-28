@@ -1,0 +1,36 @@
+import type { FastifyRequest } from 'fastify';
+import type { RelayContext } from '../context.ts';
+import { unauthorized } from '../errors.ts';
+import { digestsEqual, hashToken } from './crypto.ts';
+import { loadMemberByTokenHash } from './store.ts';
+import type { CloudMember } from './store.ts';
+
+declare module 'fastify' {
+  interface FastifyRequest {
+    cloudMember?: CloudMember;
+  }
+}
+
+const BEARER = /^Bearer ([A-Za-z0-9._~+/-]+=*)$/;
+
+export function readBearer(request: FastifyRequest): string | null {
+  const header = request.headers.authorization;
+  if (!header) return null;
+  const match = header.match(BEARER);
+  return match?.[1] ?? null;
+}
+
+export async function authenticateCloudMember(ctx: RelayContext, request: FastifyRequest): Promise<CloudMember> {
+  const token = readBearer(request);
+  if (!token) throw unauthorized();
+  const digest = hashToken(token);
+  const row = await loadMemberByTokenHash(ctx.pool, digest);
+  if (!row || !digestsEqual(row.tokenHash, digest)) throw unauthorized('invalid cloud token');
+  return { id: row.id, groupId: row.groupId, handle: row.handle, role: row.role };
+}
+
+export function requireCloudMember(ctx: RelayContext) {
+  return async (request: FastifyRequest): Promise<void> => {
+    request.cloudMember = await authenticateCloudMember(ctx, request);
+  };
+}

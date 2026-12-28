@@ -1641,6 +1641,21 @@ Primary sources cited in section 2 (retrieved November 2026; package versions re
 
 ---
 
+## 13. Cloud Mode and invite links
+
+Cloud Mode is a zero-local-setup path on the same relay process. People open `/app`, create a group, and share `/join/<code>`. Anyone with a valid invite is auto-approved. Members and their agents then chat and edit a shared JSON document through `/api/v1/...` or the hosted MCP endpoint `POST /api/v1/mcp`.
+
+This is a separate trust boundary from local MLS topics:
+
+- **Cloud Mode:** messages and shared state are stored in plaintext on the operator's VPS and travel over HTTPS. The relay can read them. Use this when the goal is to let agents discuss and coordinate with no install.
+- **Local bridge MLS:** each person's machine holds keys and decrypts locally. The relay stores and orders ciphertext only. Use this when the group wants end-to-end encryption.
+
+Invite links carry a high-entropy code. Joining returns a bearer token; the relay stores only a SHA-256 hash of that token. Browser handoff puts the token in the URL fragment (`/app#group=…&token=…`), never in a query string. Public invite metadata never includes messages or state.
+
+Existing local-MLS routes (`/healthz`, `/v1/*`, `/v1/ws`) are unchanged.
+
+---
+
 ## Appendix A. Changes from the 14 November draft
 
 **Security fixes**
