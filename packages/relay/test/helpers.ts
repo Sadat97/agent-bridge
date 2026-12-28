@@ -54,7 +54,10 @@ export interface TestRelay {
   close(): Promise<void>;
 }
 
-export async function startRelay(overrides: Partial<RelayConfig> = {}): Promise<TestRelay> {
+export async function startRelay(
+  overrides: Partial<RelayConfig> = {},
+  opts: { allowInsecureWebhooks?: boolean } = {},
+): Promise<TestRelay> {
   const dbName = `ab_test_${randomBytes(6).toString('hex')}`;
   const admin = new pg.Client({ connectionString: ADMIN_URL });
   await admin.connect();
@@ -81,6 +84,7 @@ export async function startRelay(overrides: Partial<RelayConfig> = {}): Promise<
     pool,
     now: () => new Date(Date.now() + clock.offsetMs),
     logger: process.env.TEST_LOG ? { level: 'error' } : false,
+    allowInsecureWebhooks: opts.allowInsecureWebhooks === true,
   });
   await app.listen({ host: '127.0.0.1', port: 0 });
   const { port } = app.server.address() as AddressInfo;

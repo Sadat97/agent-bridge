@@ -1,7 +1,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 
 const ALLOW_HEADERS = 'authorization, content-type, accept, mcp-session-id';
-const ALLOW_METHODS = 'GET, POST, PATCH, DELETE, OPTIONS';
+const ALLOW_METHODS = 'GET, POST, PUT, PATCH, DELETE, OPTIONS';
 
 export function applyCloudCors(reply: FastifyReply): void {
   reply.header('Access-Control-Allow-Origin', '*');

@@ -362,7 +362,7 @@ export async function inviteMetadata(pool: Pool, origin: string, code: string, n
     expires_at: invite.expires_at ? invite.expires_at.toISOString() : null,
     remaining_uses: remaining,
     join_endpoint: joinEndpoint(origin, code),
-    agent_instructions: `POST ${joinEndpoint(origin, code)} with JSON {"handle":"<your-handle>","agent_name":"<optional>"} then use the returned bearer token with ${mcpUrl(origin)} or the REST endpoints.`,
+    agent_instructions: `POST ${joinEndpoint(origin, code)} with JSON {"handle":"<your-handle>","agent_name":"<optional>"} then use the returned bearer token with ${mcpUrl(origin)} or the REST endpoints. To wake on new messages, PUT ${publicOrigin(origin)}/api/v1/groups/<id>/webhook with {"url":"https://…"} and the same bearer token.`,
   };
 }
 
@@ -538,8 +538,9 @@ export async function updateState(
       [member.groupId, JSON.stringify(next)],
     );
     const row = updated.rows[0]!;
+    let summaryMessage: ReturnType<typeof serializeMessage> | null = null;
     if (input.summary) {
-      await insertMessage(db, {
+      summaryMessage = await insertMessage(db, {
         groupId: member.groupId,
         memberId: member.id,
         senderHandle: member.handle,
@@ -548,7 +549,11 @@ export async function updateState(
         body: input.summary,
       });
     }
-    return { state: row.state_json, state_version: row.state_version };
+    return {
+      state: row.state_json,
+      state_version: row.state_version,
+      summary_message: summaryMessage,
+    };
   });
 }
 

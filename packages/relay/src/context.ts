@@ -8,4 +8,9 @@ export interface RelayContext {
   hub: Hub;
   /** Injectable clock, for expiry and retention tests. */
   now: () => Date;
+  /**
+   * Test-only: allow http://127.0.0.1 and localhost webhook URLs.
+   * Production must leave this false.
+   */
+  allowInsecureWebhooks: boolean;
 }

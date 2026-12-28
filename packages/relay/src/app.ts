@@ -31,10 +31,18 @@ export interface BuildOptions {
   pool: Pool;
   now?: () => Date;
   logger?: FastifyServerOptions['logger'];
+  /** Test-only. Never enable in production: permits loopback webhook URLs. */
+  allowInsecureWebhooks?: boolean;
 }
 
 export async function buildApp(opts: BuildOptions): Promise<{ app: FastifyInstance; ctx: RelayContext }> {
-  const ctx: RelayContext = { config: opts.config, pool: opts.pool, hub: new Hub(), now: opts.now ?? (() => new Date()) };
+  const ctx: RelayContext = {
+    config: opts.config,
+    pool: opts.pool,
+    hub: new Hub(),
+    now: opts.now ?? (() => new Date()),
+    allowInsecureWebhooks: opts.allowInsecureWebhooks === true,
+  };
 
   const app = Fastify({
     logger: opts.logger ?? false,
