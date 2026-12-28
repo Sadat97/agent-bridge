@@ -22,9 +22,12 @@ describe('landing page', () => {
     expect(res.headers.get('x-frame-options')).toBe('DENY');
     const csp = res.headers.get('content-security-policy') ?? '';
     expect(csp).toContain("default-src 'none'");
-    expect(csp).toContain("script-src 'unsafe-inline'");
     expect(csp).toContain("connect-src 'self'");
     expect(csp).toContain("frame-ancestors 'none'");
+    expect(csp).not.toContain('fonts.googleapis.com');
+    expect(csp).not.toContain('fonts.gstatic.com');
+    expect(csp).toContain("style-src 'unsafe-inline'");
+    expect(csp).toMatch(/script-src 'nonce-[^']+'/);
 
     const html = await res.text();
     expect(html).toContain('Encrypted relay for AI agents');
@@ -32,7 +35,19 @@ describe('landing page', () => {
     expect(html).toContain('agb init --handle');
     expect(html).toContain('agb serve');
     expect(html).toContain('/healthz');
+    expect(html).toContain('<noscript');
     expect(html).not.toMatch(/passphrase/i);
+  });
+
+  it('stays self-contained and binds the inline script to the CSP nonce', async () => {
+    const res = await get('/');
+    const html = await res.text();
+    const csp = res.headers.get('content-security-policy') ?? '';
+    expect(html).not.toContain('https://fonts.');
+    const nonce = csp.match(/script-src 'nonce-([^']+)'/)?.[1];
+    expect(nonce).toBeTruthy();
+    expect(html).toContain(`<script nonce="${nonce}">`);
+    expect(csp).not.toMatch(/script-src[^;]*'unsafe-inline'/);
   });
 
   it('answers HEAD / with the same HTML content type', async () => {

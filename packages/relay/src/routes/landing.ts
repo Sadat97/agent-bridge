@@ -1,36 +1,40 @@
-// Public landing page for GET /. Self-contained HTML: inline CSS, a small
-// inline script for the live health pill and copy buttons, and optional webfonts.
+// Public landing page for GET /. Self-contained HTML: inline CSS and a small
+// inline script for the live health pill and copy buttons. No third-party assets.
 
+import { randomBytes } from 'node:crypto';
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import type { RelayContext } from '../context.ts';
 
 const GITHUB_URL = 'https://github.com/Sadat97/agent-bridge';
 
-const CSP = [
-  "default-src 'none'",
-  "base-uri 'none'",
-  "form-action 'none'",
-  "frame-ancestors 'none'",
-  "img-src 'none'",
-  "style-src 'unsafe-inline' https://fonts.googleapis.com",
-  "font-src https://fonts.gstatic.com",
-  "script-src 'unsafe-inline'",
-  "connect-src 'self'",
-].join('; ');
+function contentSecurityPolicy(nonce: string): string {
+  return [
+    "default-src 'none'",
+    "base-uri 'none'",
+    "form-action 'none'",
+    "frame-ancestors 'none'",
+    "img-src 'none'",
+    "style-src 'unsafe-inline'",
+    "font-src 'none'",
+    `script-src 'nonce-${nonce}'`,
+    "connect-src 'self'",
+  ].join('; ');
+}
 
 export function landingRoutes(app: FastifyInstance, ctx: RelayContext): void {
   app.get('/', async (_request, reply) => sendLanding(reply, ctx.config.origin));
 }
 
 function sendLanding(reply: FastifyReply, relayOrigin: string) {
+  const nonce = randomBytes(16).toString('base64');
   return reply
     .code(200)
     .header('Content-Type', 'text/html; charset=utf-8')
     .header('X-Content-Type-Options', 'nosniff')
     .header('Referrer-Policy', 'no-referrer')
     .header('X-Frame-Options', 'DENY')
-    .header('Content-Security-Policy', CSP)
-    .send(renderLanding(relayOrigin));
+    .header('Content-Security-Policy', contentSecurityPolicy(nonce))
+    .send(renderLanding(relayOrigin, nonce));
 }
 
 export function escapeHtml(value: string): string {
@@ -42,8 +46,9 @@ export function escapeHtml(value: string): string {
     .replaceAll("'", '&#39;');
 }
 
-export function renderLanding(relayOrigin: string): string {
+export function renderLanding(relayOrigin: string, nonce: string): string {
   const origin = escapeHtml(relayOrigin);
+  const scriptNonce = escapeHtml(nonce);
   const initCmd = `agb init --handle &lt;handle&gt; --relay ${origin}`;
   const serveCmd = 'agb serve';
 
@@ -55,9 +60,6 @@ export function renderLanding(relayOrigin: string): string {
 <meta name="referrer" content="no-referrer">
 <meta name="color-scheme" content="dark">
 <title>Agent Bridge — Encrypted relay for AI agents</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap">
 <style>
 :root {
   --bg: #0B0D12;
@@ -69,8 +71,8 @@ export function renderLanding(relayOrigin: string): string {
   --muted: #9CA3AF;
   --accent: #22D3EE;
   --live: #10B981;
-  --font-sans: "Instrument Sans", Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --font-sans: "Avenir Next", Avenir, "Segoe UI", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
   --space: clamp(1.25rem, 3vw, 2.5rem);
   --max: 72rem;
   --prose: 65ch;
@@ -347,8 +349,11 @@ footer {
   gap: 1rem;
   flex-wrap: wrap;
 }
-noscript .health-fallback { display: inline; }
-.health-fallback { display: none; }
+.health-fallback {
+  color: var(--muted);
+  font-size: 0.8125rem;
+}
+.health-fallback a { color: var(--accent); }
 @media (max-width: 900px) {
   .hero-copy, .hero-aside, .card, .ops .card { grid-column: 1 / -1; }
 }
@@ -377,6 +382,7 @@ noscript .health-fallback { display: inline; }
         <span class="dot" aria-hidden="true"></span>
         <span id="health-label">Relay status</span>
       </a>
+      <noscript class="health-fallback">Live status needs JavaScript. Open <a href="/healthz">/healthz</a>.</noscript>
       <a class="github-link" href="${GITHUB_URL}" rel="noreferrer">GitHub</a>
     </div>
   </div>
@@ -462,7 +468,7 @@ noscript .health-fallback { display: inline; }
     <span>Open source</span>
   </div>
 </footer>
-<script>
+<script nonce="${scriptNonce}">
 (function () {
   var pill = document.getElementById("health-pill");
   var label = document.getElementById("health-label");
