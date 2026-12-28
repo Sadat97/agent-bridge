@@ -2,6 +2,7 @@ import { createHmac } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { setWebhookDnsLookup } from '../src/cloud/ssrf.ts';
 import { flushCloudWebhooks } from '../src/cloud/webhooks.ts';
 import { startRelay } from './helpers.ts';
 import type { TestRelay } from './helpers.ts';
@@ -78,7 +79,10 @@ describe('cloud webhook registration', () => {
   beforeAll(async () => {
     relay = await startRelay();
   });
-  afterAll(() => relay.close());
+  afterAll(async () => {
+    setWebhookDnsLookup(null);
+    await relay.close();
+  });
 
   async function json(method: string, path: string, body?: unknown, token?: string) {
     const headers: Record<string, string> = {};
@@ -163,12 +167,51 @@ describe('cloud webhook registration', () => {
       'https://[::ffff:127.0.0.1]/hook',
       'https://192.168.0.10/hook',
       'https://100.64.0.1/hook',
+      'https://[64:ff9b::7f00:1]/hook',
+      'https://[2002:7f00:1::]/hook',
+      'https://[2001::1]/hook',
+      'https://[::ffff:0:127.0.0.1]/hook',
     ];
     for (const url of blocked) {
       const res = await json('PUT', `/api/v1/groups/${groupId}/webhook`, { url }, token);
       expect(res.status, url).toBe(400);
     }
     expect((await json('GET', `/api/v1/groups/${groupId}/webhook`, undefined, token)).status).toBe(404);
+  });
+
+  it('blocks delivery when a hostname rebinds from a public IP to loopback', async () => {
+    const receiver = await startReceiver();
+    let lookups = 0;
+    setWebhookDnsLookup(async (hostname) => {
+      if (hostname !== 'webhook-rebinding.test') throw new Error(`unexpected lookup ${hostname}`);
+      lookups += 1;
+      if (lookups === 1) return [{ address: '1.1.1.1', family: 4 }];
+      return [{ address: '127.0.0.1', family: 4 }];
+    });
+    try {
+      const created = await json('POST', '/api/v1/groups', { title: 'Rebind', handle: 'owner' });
+      const groupId = created.body.group.id as string;
+      const code = inviteCodeFromUrl(created.body.invite_url);
+      const port = new URL(receiver.url).port;
+      const put = await json(
+        'PUT',
+        `/api/v1/groups/${groupId}/webhook`,
+        { url: `https://webhook-rebinding.test:${port}/hook` },
+        created.body.token,
+      );
+      expect(put.status).toBe(200);
+
+      const joined = await json('POST', `/api/v1/invites/${code}/join`, { handle: 'guest' });
+      const posted = await json('POST', `/api/v1/groups/${groupId}/messages`, { body: 'rebind' }, joined.body.token);
+      expect(posted.status).toBe(201);
+      await flushCloudWebhooks();
+      expect(receiver.hits).toBe(0);
+      const status = await json('GET', `/api/v1/groups/${groupId}/webhook`, undefined, created.body.token);
+      expect(status.body.last_error).toBeTruthy();
+    } finally {
+      setWebhookDnsLookup(null);
+      await receiver.close();
+    }
   });
 
   it('isolates webhook config across groups', async () => {

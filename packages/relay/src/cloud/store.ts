@@ -208,17 +208,17 @@ async function insertMember(
   handle: string,
   role: 'owner' | 'member',
   now: Date,
-): Promise<{ member: CloudMember; token: string }> {
+): Promise<{ member: CloudMember; token: string; createdAt: Date }> {
   const token = randomToken();
   const tokenHash = hashToken(token);
   const expiresAt = new Date(now.getTime() + CLOUD_TOKEN_TTL_MS);
   try {
-    const { rows } = await db.query<{ id: string }>(
+    const { rows } = await db.query<{ id: string; created_at: Date }>(
       `INSERT INTO cloud_members (group_id, handle, role, token_hash, expires_at)
-       VALUES ($1, $2, $3, $4, $5) RETURNING id`,
+       VALUES ($1, $2, $3, $4, $5) RETURNING id, created_at`,
       [groupId, handle, role, tokenHash, expiresAt],
     );
-    return { member: { id: rows[0]!.id, groupId, handle, role }, token };
+    return { member: { id: rows[0]!.id, groupId, handle, role }, token, createdAt: rows[0]!.created_at };
   } catch (err) {
     if (uniqueViolation(err)) throw conflict('handle_taken', 'that handle is already in this group');
     throw err;
@@ -390,10 +390,10 @@ export async function joinInvite(
     const active = inviteIsActive(invite, now);
     if (!active.ok) throw gone(active.code, active.message);
 
-    const { member, token } = await insertMember(db, invite.group_id, input.handle, 'member', now);
+    const { member, token, createdAt } = await insertMember(db, invite.group_id, input.handle, 'member', now);
     await db.query('UPDATE cloud_invites SET uses_count = uses_count + 1 WHERE id = $1', [invite.id]);
     const agentBit = input.agentName ? ` (${input.agentName})` : '';
-    await insertMessage(db, {
+    const joinMessage = await insertMessage(db, {
       groupId: invite.group_id,
       memberId: member.id,
       senderHandle: input.handle,
@@ -409,6 +409,8 @@ export async function joinInvite(
       app_url: appUrl(origin, group.id),
       mcp_url: mcpUrl(origin),
       endpoints: groupEndpoints(origin, group.id),
+      member_created_at: createdAt.toISOString(),
+      join_message: joinMessage,
     };
   });
 }

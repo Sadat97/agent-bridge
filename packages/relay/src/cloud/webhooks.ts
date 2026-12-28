@@ -2,7 +2,8 @@ import { createHmac, randomUUID } from 'node:crypto';
 import type { Pool } from '../db.ts';
 import type { RelayContext } from '../context.ts';
 import { badRequest, notFound } from '../errors.ts';
-import { assertSafeWebhookUrl } from './ssrf.ts';
+import { resolveSafeWebhookTarget } from './ssrf.ts';
+import { postPinnedWebhook } from './webhook-http.ts';
 import type { CloudMember } from './store.ts';
 import { loadGroup } from './store.ts';
 
@@ -83,7 +84,7 @@ export async function upsertWebhook(
   member: CloudMember,
   input: { url: unknown; secret?: unknown; events?: unknown },
 ): Promise<{ url: string; events: string[]; has_secret: boolean; updated_at: string }> {
-  const url = await assertSafeWebhookUrl(input.url, { allowInsecureWebhooks: ctx.allowInsecureWebhooks });
+  const { url } = await resolveSafeWebhookTarget(input.url, { allowInsecureWebhooks: ctx.allowInsecureWebhooks });
   const secret = parseWebhookSecret(input.secret);
   const existing = await ctx.pool.query<{ events: string[] }>(
     'SELECT events FROM cloud_webhooks WHERE member_id = $1 AND group_id = $2',
@@ -193,13 +194,35 @@ async function deliverGroupWebhooks(ctx: RelayContext, job: WebhookJob): Promise
   );
 }
 
+async function recordDeliverySuccess(ctx: RelayContext, memberId: string): Promise<void> {
+  try {
+    await ctx.pool.query(
+      `UPDATE cloud_webhooks SET last_delivered_at = now(), last_error = NULL WHERE member_id = $1`,
+      [memberId],
+    );
+  } catch {
+    // The POST already succeeded; never retry because bookkeeping failed.
+  }
+}
+
+async function recordDeliveryFailure(ctx: RelayContext, memberId: string, lastError: string): Promise<void> {
+  try {
+    await ctx.pool.query(`UPDATE cloud_webhooks SET last_error = $2 WHERE member_id = $1`, [
+      memberId,
+      lastError.slice(0, ERROR_MAX),
+    ]);
+  } catch {
+    // Status write failures must not crash the worker or trigger another POST.
+  }
+}
+
 async function deliverOne(ctx: RelayContext, row: CloudWebhookRow, event: WebhookEvent, rawBody: string): Promise<void> {
   const deliveryId = randomUUID();
   let lastError = 'delivery failed';
 
   for (let attempt = 1; attempt <= ATTEMPTS; attempt++) {
     try {
-      await assertSafeWebhookUrl(row.url, { allowInsecureWebhooks: ctx.allowInsecureWebhooks });
+      const target = await resolveSafeWebhookTarget(row.url, { allowInsecureWebhooks: ctx.allowInsecureWebhooks });
       const headers: Record<string, string> = {
         'content-type': 'application/json',
         'x-agent-bridge-event': event,
@@ -209,18 +232,16 @@ async function deliverOne(ctx: RelayContext, row: CloudWebhookRow, event: Webhoo
         const digest = createHmac('sha256', row.secret).update(rawBody).digest('hex');
         headers['x-agent-bridge-signature'] = `sha256=${digest}`;
       }
-      const response = await fetch(row.url, {
-        method: 'POST',
+      const response = await postPinnedWebhook(
+        target.url,
+        target.address,
+        target.family,
         headers,
-        body: rawBody,
-        redirect: 'error',
-        signal: AbortSignal.timeout(ATTEMPT_TIMEOUT_MS),
-      });
-      if (response.ok) {
-        await ctx.pool.query(
-          `UPDATE cloud_webhooks SET last_delivered_at = now(), last_error = NULL WHERE member_id = $1`,
-          [row.member_id],
-        );
+        rawBody,
+        ATTEMPT_TIMEOUT_MS,
+      );
+      if (response.status >= 200 && response.status < 300) {
+        await recordDeliverySuccess(ctx, row.member_id);
         return;
       }
       lastError = `http ${response.status}`;
@@ -234,10 +255,7 @@ async function deliverOne(ctx: RelayContext, row: CloudWebhookRow, event: Webhoo
     await new Promise((resolve) => setTimeout(resolve, wait));
   }
 
-  await ctx.pool.query(`UPDATE cloud_webhooks SET last_error = $2 WHERE member_id = $1`, [
-    row.member_id,
-    lastError.slice(0, ERROR_MAX),
-  ]);
+  await recordDeliveryFailure(ctx, row.member_id, lastError);
 }
 
 export function messageCreatedData(message: {
@@ -304,45 +322,26 @@ export function notifyMemberJoined(
   ctx: RelayContext,
   groupId: string,
   member: { id: string; handle: string },
+  createdAt: string,
+  message: {
+    id: number;
+    sender_handle: string;
+    sender_agent: string | null;
+    kind: string;
+    body: string;
+    payload: unknown;
+    created_at: string;
+  },
 ): void {
-  const task = (async () => {
-    const created = await ctx.pool.query<{ created_at: Date }>(
-      'SELECT created_at FROM cloud_members WHERE id = $1 AND group_id = $2',
-      [member.id, groupId],
-    );
-    const createdAt = created.rows[0]?.created_at ?? ctx.now();
-    scheduleCloudWebhooks(ctx, {
-      event: 'member.joined',
-      groupId,
-      actorMemberId: member.id,
-      data: {
-        member_id: member.id,
-        handle: member.handle,
-        created_at: createdAt.toISOString(),
-      },
-    });
-
-    const latest = await ctx.pool.query<{
-      id: number;
-      sender_handle: string;
-      sender_agent: string | null;
-      kind: string;
-      body: string;
-      payload: unknown;
-      created_at: Date;
-    }>(
-      `SELECT id, sender_handle, sender_agent, kind, body, payload, created_at
-         FROM cloud_messages WHERE group_id = $1 ORDER BY id DESC LIMIT 1`,
-      [groupId],
-    );
-    const message = latest.rows[0];
-    if (message) {
-      notifyMessageCreated(ctx, groupId, member.id, {
-        ...message,
-        created_at: message.created_at.toISOString(),
-      });
-    }
-  })().catch(() => {});
-  inflight.add(task);
-  void task.finally(() => inflight.delete(task));
+  scheduleCloudWebhooks(ctx, {
+    event: 'member.joined',
+    groupId,
+    actorMemberId: member.id,
+    data: {
+      member_id: member.id,
+      handle: member.handle,
+      created_at: createdAt,
+    },
+  });
+  notifyMessageCreated(ctx, groupId, member.id, message);
 }

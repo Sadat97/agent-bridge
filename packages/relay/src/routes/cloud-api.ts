@@ -88,8 +88,9 @@ export function cloudApiRoutes(app: FastifyInstance, ctx: RelayContext): void {
       { handle: requireHandle(body.handle), agentName: optionalAgent(body.agent_name) },
       ctx.now(),
     );
-    notifyMemberJoined(ctx, joined.group.id, joined.member);
-    return reply.code(201).send(joined);
+    notifyMemberJoined(ctx, joined.group.id, joined.member, joined.member_created_at, joined.join_message);
+    const { member_created_at: _createdAt, join_message: _joinMessage, ...bodyOut } = joined;
+    return reply.code(201).send(bodyOut);
   });
 
   app.get<{ Params: { id: string } }>('/api/v1/groups/:id', auth, async (request) => {
