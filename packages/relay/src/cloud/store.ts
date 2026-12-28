@@ -208,17 +208,17 @@ async function insertMember(
   handle: string,
   role: 'owner' | 'member',
   now: Date,
-): Promise<{ member: CloudMember; token: string }> {
+): Promise<{ member: CloudMember; token: string; createdAt: Date }> {
   const token = randomToken();
   const tokenHash = hashToken(token);
   const expiresAt = new Date(now.getTime() + CLOUD_TOKEN_TTL_MS);
   try {
-    const { rows } = await db.query<{ id: string }>(
+    const { rows } = await db.query<{ id: string; created_at: Date }>(
       `INSERT INTO cloud_members (group_id, handle, role, token_hash, expires_at)
-       VALUES ($1, $2, $3, $4, $5) RETURNING id`,
+       VALUES ($1, $2, $3, $4, $5) RETURNING id, created_at`,
       [groupId, handle, role, tokenHash, expiresAt],
     );
-    return { member: { id: rows[0]!.id, groupId, handle, role }, token };
+    return { member: { id: rows[0]!.id, groupId, handle, role }, token, createdAt: rows[0]!.created_at };
   } catch (err) {
     if (uniqueViolation(err)) throw conflict('handle_taken', 'that handle is already in this group');
     throw err;
@@ -362,7 +362,7 @@ export async function inviteMetadata(pool: Pool, origin: string, code: string, n
     expires_at: invite.expires_at ? invite.expires_at.toISOString() : null,
     remaining_uses: remaining,
     join_endpoint: joinEndpoint(origin, code),
-    agent_instructions: `POST ${joinEndpoint(origin, code)} with JSON {"handle":"<your-handle>","agent_name":"<optional>"} then use the returned bearer token with ${mcpUrl(origin)} or the REST endpoints.`,
+    agent_instructions: `POST ${joinEndpoint(origin, code)} with JSON {"handle":"<your-handle>","agent_name":"<optional>"} then use the returned bearer token with ${mcpUrl(origin)} or the REST endpoints. To wake on new messages, PUT ${publicOrigin(origin)}/api/v1/groups/<id>/webhook with {"url":"https://…"} and the same bearer token.`,
   };
 }
 
@@ -390,10 +390,10 @@ export async function joinInvite(
     const active = inviteIsActive(invite, now);
     if (!active.ok) throw gone(active.code, active.message);
 
-    const { member, token } = await insertMember(db, invite.group_id, input.handle, 'member', now);
+    const { member, token, createdAt } = await insertMember(db, invite.group_id, input.handle, 'member', now);
     await db.query('UPDATE cloud_invites SET uses_count = uses_count + 1 WHERE id = $1', [invite.id]);
     const agentBit = input.agentName ? ` (${input.agentName})` : '';
-    await insertMessage(db, {
+    const joinMessage = await insertMessage(db, {
       groupId: invite.group_id,
       memberId: member.id,
       senderHandle: input.handle,
@@ -409,6 +409,8 @@ export async function joinInvite(
       app_url: appUrl(origin, group.id),
       mcp_url: mcpUrl(origin),
       endpoints: groupEndpoints(origin, group.id),
+      member_created_at: createdAt.toISOString(),
+      join_message: joinMessage,
     };
   });
 }
@@ -538,8 +540,9 @@ export async function updateState(
       [member.groupId, JSON.stringify(next)],
     );
     const row = updated.rows[0]!;
+    let summaryMessage: ReturnType<typeof serializeMessage> | null = null;
     if (input.summary) {
-      await insertMessage(db, {
+      summaryMessage = await insertMessage(db, {
         groupId: member.groupId,
         memberId: member.id,
         senderHandle: member.handle,
@@ -548,7 +551,11 @@ export async function updateState(
         body: input.summary,
       });
     }
-    return { state: row.state_json, state_version: row.state_version };
+    return {
+      state: row.state_json,
+      state_version: row.state_version,
+      summary_message: summaryMessage,
+    };
   });
 }
 

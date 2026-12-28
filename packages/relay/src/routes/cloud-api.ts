@@ -16,6 +16,14 @@ import {
   updateState,
 } from '../cloud/store.ts';
 import {
+  deleteWebhook,
+  getWebhook,
+  notifyMemberJoined,
+  notifyMessageCreated,
+  notifyStateUpdated,
+  upsertWebhook,
+} from '../cloud/webhooks.ts';
+import {
   optionalAgent,
   optionalSummary,
   parseInviteCode,
@@ -80,7 +88,9 @@ export function cloudApiRoutes(app: FastifyInstance, ctx: RelayContext): void {
       { handle: requireHandle(body.handle), agentName: optionalAgent(body.agent_name) },
       ctx.now(),
     );
-    return reply.code(201).send(joined);
+    notifyMemberJoined(ctx, joined.group.id, joined.member, joined.member_created_at, joined.join_message);
+    const { member_created_at: _createdAt, join_message: _joinMessage, ...bodyOut } = joined;
+    return reply.code(201).send(bodyOut);
   });
 
   app.get<{ Params: { id: string } }>('/api/v1/groups/:id', auth, async (request) => {
@@ -116,6 +126,7 @@ export function cloudApiRoutes(app: FastifyInstance, ctx: RelayContext): void {
       agentName: optionalAgent(body.agent_name),
       payload: body.payload,
     });
+    notifyMessageCreated(ctx, member.groupId, member.id, message);
     return reply.code(201).send({ message });
   });
 
@@ -135,12 +146,18 @@ export function cloudApiRoutes(app: FastifyInstance, ctx: RelayContext): void {
     if (typeof body.base_version !== 'number' || !Number.isInteger(body.base_version) || body.base_version < 0) {
       throw badRequest('invalid_state', 'base_version must be a non-negative integer');
     }
-    return updateState(ctx.pool, member, {
+    const summary = optionalSummary(body.summary);
+    const updated = await updateState(ctx.pool, member, {
       baseVersion: body.base_version,
       merge: body.merge,
       patch: body.patch,
-      summary: optionalSummary(body.summary),
+      summary,
     });
+    notifyStateUpdated(ctx, member, { state_version: updated.state_version, summary, state: updated.state });
+    if (updated.summary_message) {
+      notifyMessageCreated(ctx, member.groupId, member.id, updated.summary_message);
+    }
+    return { state: updated.state, state_version: updated.state_version };
   });
 
   app.post<{ Params: { id: string } }>('/api/v1/groups/:id/invites', auth, async (request, reply) => {
@@ -192,4 +209,27 @@ export function cloudApiRoutes(app: FastifyInstance, ctx: RelayContext): void {
       return revokeMember(ctx.pool, member, memberId, ctx.now());
     },
   );
+
+  app.put<{ Params: { id: string } }>('/api/v1/groups/:id/webhook', auth, async (request) => {
+    const member = memberOf(request);
+    const groupId = parseUuid('id', request.params.id);
+    requireMemberScope(member, groupId);
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    return upsertWebhook(ctx, member, { url: body.url, secret: body.secret, events: body.events });
+  });
+
+  app.get<{ Params: { id: string } }>('/api/v1/groups/:id/webhook', auth, async (request) => {
+    const member = memberOf(request);
+    const groupId = parseUuid('id', request.params.id);
+    requireMemberScope(member, groupId);
+    return getWebhook(ctx.pool, member);
+  });
+
+  app.delete<{ Params: { id: string } }>('/api/v1/groups/:id/webhook', auth, async (request, reply) => {
+    const member = memberOf(request);
+    const groupId = parseUuid('id', request.params.id);
+    requireMemberScope(member, groupId);
+    await deleteWebhook(ctx.pool, member);
+    return reply.code(204).send();
+  });
 }

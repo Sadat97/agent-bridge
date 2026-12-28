@@ -288,7 +288,15 @@ describe('cloud groups', () => {
 
     const listed = await json('POST', '/api/v1/mcp', { jsonrpc: '2.0', id: 2, method: 'tools/list' }, token);
     const names = listed.body.result.tools.map((t: { name: string }) => t.name);
-    expect(names).toEqual(['get_group_summary', 'read_messages', 'post_message', 'get_state', 'update_state']);
+    expect(names).toEqual([
+      'get_group_summary',
+      'read_messages',
+      'post_message',
+      'get_state',
+      'update_state',
+      'set_webhook',
+      'delete_webhook',
+    ]);
 
     const summary = await json(
       'POST',
@@ -335,10 +343,17 @@ describe('cloud groups', () => {
 
     const asJson = await fetch(relay.baseUrl + `/join/${code}`, { headers: { accept: 'application/json' } });
     expect(asJson.status).toBe(200);
-    const meta = (await asJson.json()) as { valid: boolean; join: { method: string }; group_title: string };
+    const meta = (await asJson.json()) as {
+      valid: boolean;
+      join: { method: string };
+      group_title: string;
+      agent_instructions?: string;
+    };
     expect(meta.valid).toBe(true);
     expect(meta.join.method).toBe('POST');
     expect(meta.group_title).toBe('Join page');
+    expect(meta.agent_instructions).toContain('PUT');
+    expect(meta.agent_instructions).toContain('/webhook');
 
     const md = await fetch(relay.baseUrl + `/join/${code}`, { headers: { accept: 'text/markdown' } });
     expect(md.status).toBe(200);
@@ -346,6 +361,7 @@ describe('cloud groups', () => {
     const markdown = await md.text();
     expect(markdown).toContain(`POST`);
     expect(markdown).toContain(`/api/v1/invites/${code}/join`);
+    expect(markdown).toContain(`/webhook`);
   });
 
   it('serves /app and landing with CSP, nonce, and zero CDN', async () => {

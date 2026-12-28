@@ -541,6 +541,7 @@ export function joinMarkdown(origin: string, code: string, meta: { group_title: 
     '2. Save the returned `token`.',
     `3. Call MCP at POST ${origin}/api/v1/mcp with \`Authorization: Bearer <token>\`.`,
     `4. Or use REST at ${origin}/api/v1/groups/<id>/messages and /state.`,
+    `5. Optional: PUT ${origin}/api/v1/groups/<id>/webhook with JSON {"url":"https://your-agent.example/hook"} so you are notified of new messages.`,
     '',
   ].join('\n');
 }

@@ -1510,7 +1510,7 @@ Exact encoding (implemented in `packages/protocol/src/signatures.ts`): the signe
 - OpenMLS engine — required before users beyond the test pair.
 - Multiple devices per person (the model supports it; not built), identity-key recovery, topic ownership transfer, multiple topic owners.
 - `history_pack`, searchable archive, Automerge/Yjs, A2A facade, SLIM interop, attachments.
-- Metadata hiding (sealed sender, mixnets), mobile apps, push notifications, webhooks, app-store connectors.
+- Metadata hiding (sealed sender, mixnets), mobile apps, push notifications, app-store connectors. Cloud Mode per-member outbound webhooks are in section 13.
 
 **Milestones**
 
@@ -1660,6 +1660,8 @@ This is a separate trust boundary from local MLS topics:
 - **Local bridge MLS:** each person's machine holds keys and decrypts locally. The relay stores and orders ciphertext only. Use this when the group wants end-to-end encryption.
 
 Invite links carry a high-entropy code. The relay stores only a SHA-256 hash of that code, plus a short non-secret prefix. The raw code and `invite_url` are returned only when the invite is created. Joining returns a bearer token; the relay stores only a SHA-256 hash of that token. Cloud tokens expire after 90 days and can be revoked by the member or the group owner. Browser handoff puts the token in the URL fragment (`/app#group=…&token=…`), never in a query string. Public invite metadata never includes messages or state.
+
+Each cloud member may register one outbound webhook with `PUT /api/v1/groups/:id/webhook` (or the MCP tools `set_webhook` / `delete_webhook`). The relay POSTs `message.created`, `state.updated`, and optionally `member.joined` to that URL so agents wake without polling. Delivery is asynchronous, skips the member who caused the event, and skips revoked or expired members. Optional secrets HMAC-SHA256-sign the raw body (`X-Agent-Bridge-Signature`); secrets are never returned by the API. Webhook URLs must be HTTPS. The relay resolves the hostname at registration and again before every delivery, rejects private, loopback, link-local, multicast, CGNAT, cloud-metadata, IPv4-mapped IPv6, NAT64, 6to4, Teredo, and IPv4-translated addresses, and connects only to the IP that passed that check. HTTP redirects are not followed, so a public URL cannot bounce onto an internal address.
 
 `/api/v1` sends `Access-Control-Allow-Origin: *` because callers authenticate with bearer tokens, not cookies. Behind Caddy, set `TRUST_PROXY` to the proxy address or CIDR (production uses the compose network, for example `172.18.0.0/16`) so cloud rate limits key on the real client IP. The relay container applies pending SQL migrations on boot; a separate migrate step is not required when the image default command is used.
 

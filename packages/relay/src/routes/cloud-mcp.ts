@@ -2,6 +2,12 @@ import type { FastifyInstance } from 'fastify';
 import { authenticateCloudMember } from '../cloud/auth.ts';
 import { isPatch, isPlainObject } from '../cloud/json.ts';
 import { groupSnapshot, listMessages, postMessage, readState, updateState } from '../cloud/store.ts';
+import {
+  deleteWebhook,
+  notifyMessageCreated,
+  notifyStateUpdated,
+  upsertWebhook,
+} from '../cloud/webhooks.ts';
 import { optionalAgent, optionalSummary, parseKind, requireBody } from '../cloud/validate.ts';
 import type { RelayContext } from '../context.ts';
 import { RelayError } from '../errors.ts';
@@ -60,6 +66,29 @@ const TOOLS = [
       },
       additionalProperties: false,
     },
+  },
+  {
+    name: 'set_webhook',
+    description:
+      'Register or replace this member\'s outbound webhook. url must be https. Optional secret is used for HMAC-SHA256 signatures and is never returned. events defaults to message.created and state.updated.',
+    inputSchema: {
+      type: 'object',
+      required: ['url'],
+      properties: {
+        url: { type: 'string' },
+        secret: { type: 'string' },
+        events: {
+          type: 'array',
+          items: { type: 'string', enum: ['message.created', 'state.updated', 'member.joined'] },
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'delete_webhook',
+    description: 'Remove this member\'s outbound webhook.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
 ];
 
@@ -179,14 +208,14 @@ async function dispatchTool(
       return { messages: await listMessages(ctx.pool, member.groupId, afterId, limit) };
     }
     case 'post_message': {
-      return {
-        message: await postMessage(ctx.pool, member, {
-          body: requireBody(args.body),
-          kind: parseKind(args.kind),
-          agentName: optionalAgent(args.agent_name),
-          payload: undefined,
-        }),
-      };
+      const message = await postMessage(ctx.pool, member, {
+        body: requireBody(args.body),
+        kind: parseKind(args.kind),
+        agentName: optionalAgent(args.agent_name),
+        payload: undefined,
+      });
+      notifyMessageCreated(ctx, member.groupId, member.id, message);
+      return { message };
     }
     case 'get_state':
       return readState(ctx.pool, member);
@@ -200,13 +229,24 @@ async function dispatchTool(
       if (args.patch !== undefined && !isPatch(args.patch)) {
         throw new RelayError(400, 'invalid_patch', 'patch must be an RFC 6902 JSON Patch array');
       }
-      return updateState(ctx.pool, member, {
+      const summary = optionalSummary(args.summary);
+      const updated = await updateState(ctx.pool, member, {
         baseVersion: args.base_version,
         merge: args.merge,
         patch: args.patch,
-        summary: optionalSummary(args.summary),
+        summary,
       });
+      notifyStateUpdated(ctx, member, { state_version: updated.state_version, summary, state: updated.state });
+      if (updated.summary_message) {
+        notifyMessageCreated(ctx, member.groupId, member.id, updated.summary_message);
+      }
+      return { state: updated.state, state_version: updated.state_version };
     }
+    case 'set_webhook':
+      return upsertWebhook(ctx, member, { url: args.url, secret: args.secret, events: args.events });
+    case 'delete_webhook':
+      await deleteWebhook(ctx.pool, member);
+      return { deleted: true };
     default:
       throw new RelayError(404, 'not_found', 'unknown tool');
   }
