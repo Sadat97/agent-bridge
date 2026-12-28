@@ -12,6 +12,10 @@ export class SlidingWindow {
     this.max = max;
   }
 
+  reset(): void {
+    this.#hits.clear();
+  }
+
   allow(key: string, now = Date.now()): boolean {
     const cutoff = now - this.windowMs;
     const next = (this.#hits.get(key) ?? []).filter((t) => t > cutoff);
@@ -28,6 +32,12 @@ export class SlidingWindow {
 export const cloudCreateLimit = new SlidingWindow(60_000, 60);
 export const cloudJoinLimit = new SlidingWindow(60_000, 40);
 export const cloudWriteLimit = new SlidingWindow(60_000, 120);
+
+export function resetCloudLimits(): void {
+  cloudCreateLimit.reset();
+  cloudJoinLimit.reset();
+  cloudWriteLimit.reset();
+}
 
 export function clientKey(request: FastifyRequest): string {
   return request.ip || 'unknown';

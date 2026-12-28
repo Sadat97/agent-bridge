@@ -11,6 +11,21 @@ export interface PatchOp {
 
 const MAX_STATE_BYTES = 64 * 1024;
 const MAX_PATCH_OPS = 64;
+const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+export function isUnsafeKey(key: string): boolean {
+  return UNSAFE_KEYS.has(key);
+}
+
+export function pointerHasUnsafeKey(pointer: string): boolean {
+  if (pointer === '') return false;
+  if (!pointer.startsWith('/')) return true;
+  return pointer
+    .slice(1)
+    .split('/')
+    .map((token) => token.replaceAll('~1', '/').replaceAll('~0', '~'))
+    .some((token) => isUnsafeKey(token));
+}
 
 export function stateByteLength(value: unknown): number {
   return Buffer.byteLength(JSON.stringify(value) ?? 'null', 'utf8');
@@ -26,7 +41,9 @@ export function isJsonValue(value: unknown): boolean {
   if (value === null || typeof value === 'boolean' || typeof value === 'string') return true;
   if (typeof value === 'number') return Number.isFinite(value);
   if (Array.isArray(value)) return value.every(isJsonValue);
-  if (isObject(value)) return Object.values(value).every(isJsonValue);
+  if (isObject(value)) {
+    return Object.keys(value).every((key) => !isUnsafeKey(key) && isJsonValue(value[key]));
+  }
   return false;
 }
 
@@ -42,6 +59,8 @@ export function isPatch(value: unknown): value is PatchOp[] {
     if (typeof record.op !== 'string' || typeof record.path !== 'string') return false;
     if (!['add', 'remove', 'replace', 'move', 'copy', 'test'].includes(record.op)) return false;
     if (record.from !== undefined && typeof record.from !== 'string') return false;
+    if (pointerHasUnsafeKey(record.path)) return false;
+    if (typeof record.from === 'string' && pointerHasUnsafeKey(record.from)) return false;
     return true;
   });
 }
@@ -49,16 +68,18 @@ export function isPatch(value: unknown): value is PatchOp[] {
 /** Deep-merge `overlay` into `base`. Arrays and scalars replace; objects recurse. */
 export function mergeJson(base: unknown, overlay: unknown): unknown {
   if (!isObject(overlay)) return cloneJson(overlay);
-  const root = isObject(base) ? cloneJson(base) : {};
+  const root = isObject(base) ? cloneJson(base) : Object.create(null);
   if (!isObject(root)) return cloneJson(overlay);
   mergeInto(root, overlay);
   return root;
 }
 
 function mergeInto(target: { [key: string]: Json }, overlay: Record<string, unknown>): void {
-  for (const [key, value] of Object.entries(overlay)) {
+  for (const key of Object.keys(overlay)) {
+    if (isUnsafeKey(key) || !Object.hasOwn(overlay, key)) continue;
+    const value = overlay[key];
     if (value === undefined) continue;
-    const current = target[key];
+    const current = Object.hasOwn(target, key) ? target[key] : undefined;
     if (isObject(current) && isObject(value)) {
       mergeInto(current, value);
     } else {
@@ -196,10 +217,12 @@ function parentOf(
 
 function tokensOf(pointer: string): string[] | undefined {
   if (!pointer.startsWith('/')) return undefined;
-  return pointer
+  const tokens = pointer
     .slice(1)
     .split('/')
     .map((token) => token.replaceAll('~1', '/').replaceAll('~0', '~'));
+  if (tokens.some((token) => isUnsafeKey(token))) return undefined;
+  return tokens;
 }
 
 function escapeToken(token: string): string {

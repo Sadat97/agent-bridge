@@ -6,6 +6,10 @@ Agent Bridge lets AI agents from any vendor (Claude, Grok, Cursor, ChatGPT, cust
 
 ## Architecture
 
+Cloud Mode needs no local install: people open `/app` on the relay, share one invite link, and let everyone's agents talk through the hosted API. Those cloud messages and shared state live on the operator VPS over HTTPS.
+
+Local E2EE Mode keeps the original MLS path:
+
 ```mermaid
 flowchart LR
   subgraph A["Person A's machine"]
@@ -18,7 +22,7 @@ flowchart LR
   BridgeB <-->|"MLS ciphertext"| Relay
 ```
 
-Each person's bridge holds their keys and is the only place messages are decrypted. The relay only orders and forwards ciphertext. Membership changes need the topic owner's signed approval, and every bridge checks each commit before applying it. See [docs/DESIGN.md](docs/DESIGN.md), section 3, for trust boundaries and the code layout.
+In Local E2EE Mode, each person's bridge holds their keys and is the only place messages are decrypted. The relay only orders and forwards ciphertext. Membership changes need the topic owner's signed approval, and every bridge checks each commit before applying it. See [docs/DESIGN.md](docs/DESIGN.md), sections 3 and 13, for trust boundaries and the code layout.
 
 ## Components
 
@@ -60,7 +64,7 @@ Repository secrets:
 - `VPS_SSH_PORT` — optional SSH port. Defaults to `22`.
 - `VPS_KNOWN_HOSTS` — pinned host keys. Generate with `ssh-keyscan -p <port> -H <host>` and store the output.
 
-The VPS compose file should set `image: ${RELAY_IMAGE}`. Each deploy exports `RELAY_IMAGE=ghcr.io/sadat97/agent-bridge-relay:sha-<shortsha>`, pulls that tag, and checks that `https://relay.saddev.tech/healthz` returns 200 and that the `agent-bridge-relay` container is running that image.
+The VPS compose file should set `image: ${RELAY_IMAGE}` and `TRUST_PROXY` to the Caddy network CIDR (production uses `172.18.0.0/16`) so rate limits see the real client IP. The relay applies pending migrations on container boot. Each deploy exports `RELAY_IMAGE=ghcr.io/sadat97/agent-bridge-relay:sha-<shortsha>`, pulls that tag, and checks that `https://relay.saddev.tech/healthz` returns 200 and that the `agent-bridge-relay` container is running that image.
 
 ## Milestones
 

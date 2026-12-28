@@ -4,8 +4,8 @@ import { withTransaction } from '../db.ts';
 import type { Pool } from '../db.ts';
 import { badRequest, conflict, forbidden, gone, notFound } from '../errors.ts';
 import { uniqueViolation } from '../validate.ts';
-import { hashToken, randomToken } from './crypto.ts';
-import { applyPatch, assertStateSize, isJsonValue, isPatch, isPlainObject, mergeJson } from './json.ts';
+import { hashInviteCode, hashToken, invitePrefix, randomToken } from './crypto.ts';
+import { applyPatch, assertStateSize, isJsonValue, isPatch, isPlainObject, isUnsafeKey, mergeJson } from './json.ts';
 import type { PatchOp } from './json.ts';
 import { slugFromTitle } from './validate.ts';
 import type { MessageKind } from './validate.ts';
@@ -41,7 +41,9 @@ export interface CloudMessageRow {
 }
 
 export interface CloudInviteRow {
-  code: string;
+  id: string;
+  code_hash: string;
+  code_prefix: string;
   group_id: string;
   created_by_member_id: string;
   max_uses: number | null;
@@ -53,7 +55,12 @@ export interface CloudInviteRow {
   inviter_handle: string;
 }
 
+export interface CreatedInvite extends CloudInviteRow {
+  code: string;
+}
+
 const INVITE_TTL_HOURS = 7 * 24;
+export const CLOUD_TOKEN_TTL_MS = 90 * 24 * 3600 * 1000;
 
 export function publicOrigin(origin: string): string {
   return origin.replace(/\/$/, '');
@@ -96,17 +103,32 @@ async function uniqueSlug(db: Queryable, title: string): Promise<string> {
   return `${base}-${randomBytes(8).toString('hex')}`;
 }
 
-export async function loadMemberByTokenHash(db: Queryable, tokenHash: string): Promise<(CloudMember & { tokenHash: string }) | null> {
+export async function loadMemberByTokenHash(
+  db: Queryable,
+  tokenHash: string,
+): Promise<(CloudMember & { tokenHash: string; expiresAt: Date; revokedAt: Date | null }) | null> {
   const { rows } = await db.query<{
     id: string;
     group_id: string;
     handle: string;
     role: 'owner' | 'member';
     token_hash: string;
-  }>('SELECT id, group_id, handle, role, token_hash FROM cloud_members WHERE token_hash = $1', [tokenHash]);
+    expires_at: Date;
+    revoked_at: Date | null;
+  }>('SELECT id, group_id, handle, role, token_hash, expires_at, revoked_at FROM cloud_members WHERE token_hash = $1', [
+    tokenHash,
+  ]);
   const row = rows[0];
   if (!row) return null;
-  return { id: row.id, groupId: row.group_id, handle: row.handle, role: row.role, tokenHash: row.token_hash };
+  return {
+    id: row.id,
+    groupId: row.group_id,
+    handle: row.handle,
+    role: row.role,
+    tokenHash: row.token_hash,
+    expiresAt: row.expires_at,
+    revokedAt: row.revoked_at,
+  };
 }
 
 export async function loadGroup(db: Queryable, groupId: string): Promise<CloudGroupRow | null> {
@@ -185,14 +207,16 @@ async function insertMember(
   groupId: string,
   handle: string,
   role: 'owner' | 'member',
+  now: Date,
 ): Promise<{ member: CloudMember; token: string }> {
   const token = randomToken();
   const tokenHash = hashToken(token);
+  const expiresAt = new Date(now.getTime() + CLOUD_TOKEN_TTL_MS);
   try {
     const { rows } = await db.query<{ id: string }>(
-      `INSERT INTO cloud_members (group_id, handle, role, token_hash)
-       VALUES ($1, $2, $3, $4) RETURNING id`,
-      [groupId, handle, role, tokenHash],
+      `INSERT INTO cloud_members (group_id, handle, role, token_hash, expires_at)
+       VALUES ($1, $2, $3, $4, $5) RETURNING id`,
+      [groupId, handle, role, tokenHash, expiresAt],
     );
     return { member: { id: rows[0]!.id, groupId, handle, role }, token };
   } catch (err) {
@@ -206,15 +230,15 @@ async function insertInvite(
   groupId: string,
   memberId: string,
   opts: { maxUses?: number | null; expiresAt?: Date | null },
-): Promise<CloudInviteRow> {
+): Promise<CreatedInvite> {
   const code = randomToken(24);
   const { rows } = await db.query<CloudInviteRow>(
-    `INSERT INTO cloud_invites (code, group_id, created_by_member_id, max_uses, expires_at)
-     VALUES ($1, $2, $3, $4, $5)
-     RETURNING code, group_id, created_by_member_id, max_uses, uses_count, expires_at, revoked_at, created_at`,
-    [code, groupId, memberId, opts.maxUses ?? null, opts.expiresAt ?? null],
+    `INSERT INTO cloud_invites (code_hash, code_prefix, group_id, created_by_member_id, max_uses, expires_at)
+     VALUES ($1, $2, $3, $4, $5, $6)
+     RETURNING id, code_hash, code_prefix, group_id, created_by_member_id, max_uses, uses_count, expires_at, revoked_at, created_at`,
+    [hashInviteCode(code), invitePrefix(code), groupId, memberId, opts.maxUses ?? null, opts.expiresAt ?? null],
   );
-  return rows[0]!;
+  return { ...rows[0]!, code, group_title: '', inviter_handle: '' };
 }
 
 async function insertMessage(
@@ -261,7 +285,7 @@ export async function createGroup(
       [slug, input.title, input.handle],
     );
     const group = rows[0]!;
-    const { member, token } = await insertMember(db, group.id, input.handle, 'owner');
+    const { member, token } = await insertMember(db, group.id, input.handle, 'owner', now);
     const expiresAt = new Date(now.getTime() + INVITE_TTL_HOURS * 3600 * 1000);
     const invite = await insertInvite(db, group.id, member.id, { expiresAt });
     await insertMessage(db, {
@@ -284,11 +308,13 @@ export async function createGroup(
   });
 }
 
-export function serializeInvite(invite: CloudInviteRow, origin: string) {
+export function serializeInvite(invite: CreatedInvite, origin: string) {
   const remaining =
     invite.max_uses === null ? null : Math.max(0, invite.max_uses - invite.uses_count);
   return {
+    id: invite.id,
     code: invite.code,
+    code_prefix: invite.code_prefix,
     invite_url: inviteUrl(origin, invite.code),
     max_uses: invite.max_uses,
     uses_count: invite.uses_count,
@@ -299,14 +325,15 @@ export function serializeInvite(invite: CloudInviteRow, origin: string) {
 }
 
 export async function loadInvite(db: Queryable, code: string): Promise<CloudInviteRow | null> {
+  const digest = hashInviteCode(code);
   const { rows } = await db.query<CloudInviteRow>(
-    `SELECT i.code, i.group_id, i.created_by_member_id, i.max_uses, i.uses_count, i.expires_at, i.revoked_at, i.created_at,
+    `SELECT i.id, i.code_hash, i.code_prefix, i.group_id, i.created_by_member_id, i.max_uses, i.uses_count, i.expires_at, i.revoked_at, i.created_at,
             g.title AS group_title, m.handle AS inviter_handle
        FROM cloud_invites i
        JOIN cloud_groups g ON g.id = i.group_id
        JOIN cloud_members m ON m.id = i.created_by_member_id
-      WHERE i.code = $1`,
-    [code],
+      WHERE i.code_hash = $1`,
+    [digest],
   );
   return rows[0] ?? null;
 }
@@ -347,23 +374,24 @@ export async function joinInvite(
   now: Date,
 ) {
   return withTransaction(pool, async (db) => {
+    const digest = hashInviteCode(code);
     const { rows } = await db.query<CloudInviteRow>(
-      `SELECT i.code, i.group_id, i.created_by_member_id, i.max_uses, i.uses_count, i.expires_at, i.revoked_at, i.created_at,
+      `SELECT i.id, i.code_hash, i.code_prefix, i.group_id, i.created_by_member_id, i.max_uses, i.uses_count, i.expires_at, i.revoked_at, i.created_at,
               g.title AS group_title, m.handle AS inviter_handle
          FROM cloud_invites i
          JOIN cloud_groups g ON g.id = i.group_id
          JOIN cloud_members m ON m.id = i.created_by_member_id
-        WHERE i.code = $1
+        WHERE i.code_hash = $1
         FOR UPDATE OF i`,
-      [code],
+      [digest],
     );
     const invite = rows[0];
     if (!invite) throw notFound('invite not found');
     const active = inviteIsActive(invite, now);
     if (!active.ok) throw gone(active.code, active.message);
 
-    const { member, token } = await insertMember(db, invite.group_id, input.handle, 'member');
-    await db.query('UPDATE cloud_invites SET uses_count = uses_count + 1 WHERE code = $1', [code]);
+    const { member, token } = await insertMember(db, invite.group_id, input.handle, 'member', now);
+    await db.query('UPDATE cloud_invites SET uses_count = uses_count + 1 WHERE id = $1', [invite.id]);
     const agentBit = input.agentName ? ` (${input.agentName})` : '';
     await insertMessage(db, {
       groupId: invite.group_id,
@@ -398,15 +426,20 @@ export async function groupSnapshot(pool: Pool, origin: string, member: CloudMem
     state: group.state_json,
     state_version: group.state_version,
     messages,
-    invite_url: invite ? inviteUrl(origin, invite.code) : null,
+    invite_id: invite?.id ?? null,
+    invite_prefix: invite?.code_prefix ?? null,
     mcp_url: mcpUrl(origin),
     app_url: appUrl(origin, group.id),
   };
 }
 
-async function latestActiveInvite(db: Queryable, groupId: string, now: Date): Promise<{ code: string } | null> {
-  const { rows } = await db.query<{ code: string }>(
-    `SELECT code FROM cloud_invites
+async function latestActiveInvite(
+  db: Queryable,
+  groupId: string,
+  now: Date,
+): Promise<{ id: string; code_prefix: string } | null> {
+  const { rows } = await db.query<{ id: string; code_prefix: string }>(
+    `SELECT id, code_prefix FROM cloud_invites
       WHERE group_id = $1 AND revoked_at IS NULL
         AND (expires_at IS NULL OR expires_at > $2)
         AND (max_uses IS NULL OR uses_count < max_uses)
@@ -459,6 +492,9 @@ export async function updateState(
   }
   if (input.merge !== undefined && !isPlainObject(input.merge)) {
     throw badRequest('invalid_state', 'merge must be a JSON object');
+  }
+  if (input.merge !== undefined && mergeHasUnsafeKey(input.merge)) {
+    throw badRequest('invalid_state', 'merge contains a forbidden key');
   }
   if (input.patch !== undefined && !isPatch(input.patch)) {
     throw badRequest('invalid_patch', 'patch must be an RFC 6902 JSON Patch array');
@@ -530,22 +566,54 @@ export async function createInvite(
     maxUses: input.maxUses,
     expiresAt,
   });
-  return serializeInvite({ ...invite, group_title: '', inviter_handle: member.handle }, origin);
+  return serializeInvite(invite, origin);
 }
 
-export async function revokeInvite(pool: Pool, member: CloudMember, code: string, now: Date) {
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export async function revokeInvite(pool: Pool, member: CloudMember, idOrCode: string, now: Date) {
   if (member.role !== 'owner') throw forbidden('owner_only', 'only the group owner can revoke invites');
-  const { rows } = await pool.query<CloudInviteRow>(
-    `UPDATE cloud_invites
-        SET revoked_at = $3
-      WHERE code = $1 AND group_id = $2 AND revoked_at IS NULL
-      RETURNING code, group_id, created_by_member_id, max_uses, uses_count, expires_at, revoked_at, created_at`,
-    [code, member.groupId, now],
+  const byId = UUID_RE.test(idOrCode);
+  const { rows } = await pool.query<{ id: string }>(
+    byId
+      ? `UPDATE cloud_invites
+            SET revoked_at = $3
+          WHERE id = $1 AND group_id = $2 AND revoked_at IS NULL
+          RETURNING id`
+      : `UPDATE cloud_invites
+            SET revoked_at = $3
+          WHERE code_hash = $1 AND group_id = $2 AND revoked_at IS NULL
+          RETURNING id`,
+    [byId ? idOrCode : hashInviteCode(idOrCode), member.groupId, now],
   );
   if (!rows[0]) throw notFound('invite not found');
-  return { revoked: true, code };
+  return { revoked: true, id: rows[0].id };
+}
+
+export async function revokeMember(pool: Pool, actor: CloudMember, memberId: string, now: Date) {
+  if (actor.role !== 'owner' && actor.id !== memberId) {
+    throw forbidden('owner_or_self', 'only the owner or the member can revoke this token');
+  }
+  const { rows } = await pool.query<{ id: string }>(
+    `UPDATE cloud_members
+        SET revoked_at = $3
+      WHERE id = $1 AND group_id = $2 AND revoked_at IS NULL
+      RETURNING id`,
+    [memberId, actor.groupId, now],
+  );
+  if (!rows[0]) throw notFound('member not found');
+  return { revoked: true, member_id: rows[0].id };
 }
 
 export function requireMemberScope(member: CloudMember, groupId: string): void {
   if (member.groupId !== groupId) throw forbidden('wrong_group', 'token is not valid for this group');
+}
+
+function mergeHasUnsafeKey(value: unknown): boolean {
+  if (Array.isArray(value)) return value.some(mergeHasUnsafeKey);
+  if (!isPlainObject(value)) return false;
+  for (const key of Object.keys(value)) {
+    if (isUnsafeKey(key) || mergeHasUnsafeKey(value[key])) return true;
+  }
+  return false;
 }

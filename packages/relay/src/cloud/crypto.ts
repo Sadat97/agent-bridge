@@ -22,3 +22,11 @@ export function digestsEqual(left: string, right: string): boolean {
 export function hashToken(token: string): string {
   return sha256Hex(token);
 }
+
+export function hashInviteCode(code: string): string {
+  return sha256Hex(code);
+}
+
+export function invitePrefix(code: string): string {
+  return code.slice(0, 8);
+}

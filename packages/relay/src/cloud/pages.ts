@@ -200,7 +200,7 @@ details.mobile-state { display: none; }
   var TOKEN_KEY = "ab.cloud.token";
   var GROUP_KEY = "ab.cloud.group";
   var INVITE_KEY = "ab.cloud.invite";
-  var state = { token: "", groupId: "", inviteUrl: "", mcpUrl: "", snapshot: null };
+  var state = { token: "", groupId: "", inviteUrl: "", mcpUrl: "", role: "", snapshot: null };
 
   function $(id) { return document.getElementById(id); }
   function show(el, on) { if (el) el.classList.toggle("hidden", !on); }
@@ -318,6 +318,7 @@ details.mobile-state { display: none; }
     state.snapshot = snap;
     state.mcpUrl = snap.mcp_url || state.mcpUrl;
     if (snap.invite_url) state.inviteUrl = snap.invite_url;
+    state.role = snap.me && snap.me.role ? snap.me.role : state.role;
     persist();
     show($("create-panel"), false);
     show($("group-panel"), true);
@@ -381,7 +382,18 @@ details.mobile-state { display: none; }
   });
 
   $("copy-invite").addEventListener("click", function () {
-    if (state.inviteUrl) copyText(state.inviteUrl, $("copy-invite"));
+    if (state.inviteUrl) {
+      copyText(state.inviteUrl, $("copy-invite"));
+      return;
+    }
+    if (state.role !== "owner") return;
+    api("/api/v1/groups/" + encodeURIComponent(state.groupId) + "/invites", { method: "POST", body: {} }).then(function (res) {
+      if (res.status === 201 && res.body.invite_url) {
+        state.inviteUrl = res.body.invite_url;
+        persist();
+        copyText(state.inviteUrl, $("copy-invite"));
+      }
+    });
   });
   $("copy-agent").addEventListener("click", function () {
     copyText(agentPrompt(), $("copy-agent"));

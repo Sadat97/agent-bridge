@@ -49,11 +49,21 @@ describe('cloud groups', () => {
     expect(created.body.invite_url).toContain('/join/');
     expect(created.body.mcp_url).toContain('/api/v1/mcp');
 
-    const stored = await relay.pool.query('SELECT token_hash FROM cloud_members WHERE group_id = $1', [
+    const stored = await relay.pool.query('SELECT token_hash, expires_at FROM cloud_members WHERE group_id = $1', [
       created.body.group.id,
     ]);
     expect(stored.rows[0].token_hash).toHaveLength(64);
     expect(stored.rows[0].token_hash).not.toBe(created.body.token);
+    expect(stored.rows[0].expires_at).toBeTruthy();
+
+    const code = inviteCodeFromUrl(created.body.invite_url);
+    const invites = await relay.pool.query('SELECT code_hash, code_prefix FROM cloud_invites WHERE group_id = $1', [
+      created.body.group.id,
+    ]);
+    expect(invites.rows[0].code_hash).toHaveLength(64);
+    expect(invites.rows[0].code_hash).not.toBe(code);
+    expect(invites.rows[0].code_prefix).toBe(code.slice(0, 8));
+    expect(JSON.stringify(invites.rows[0])).not.toContain(code);
   });
 
   it('returns public invite metadata without messages or state', async () => {
@@ -109,10 +119,54 @@ describe('cloud groups', () => {
     relay.clock.offsetMs = 0;
 
     const revocable = await json('POST', `/api/v1/groups/${groupId}/invites`, { expires_in_hours: 24 }, owner);
-    const revoked = await json('DELETE', `/api/v1/groups/${groupId}/invites/${revocable.body.code}`, undefined, owner);
+    const revoked = await json('DELETE', `/api/v1/groups/${groupId}/invites/${revocable.body.id}`, undefined, owner);
     expect(revoked.status).toBe(200);
     const afterRevoke = await json('POST', `/api/v1/invites/${revocable.body.code}/join`, { handle: 'ivy' });
     expect(afterRevoke.status).toBe(410);
+  });
+
+  it('expires and revokes cloud bearer tokens', async () => {
+    const created = await json('POST', '/api/v1/groups', { title: 'Tokens', handle: 'rita' });
+    const owner = created.body.token as string;
+    const groupId = created.body.group.id as string;
+    const code = inviteCodeFromUrl(created.body.invite_url);
+    const joined = await json('POST', `/api/v1/invites/${code}/join`, { handle: 'seth' });
+    expect(joined.status).toBe(201);
+
+    const selfRevoke = await json(
+      'POST',
+      `/api/v1/groups/${groupId}/members/${joined.body.member.id}/revoke`,
+      {},
+      joined.body.token,
+    );
+    expect(selfRevoke.status).toBe(200);
+    const afterSelf = await json('GET', `/api/v1/groups/${groupId}`, undefined, joined.body.token);
+    expect(afterSelf.status).toBe(401);
+
+    const other = await json('POST', `/api/v1/invites/${code}/join`, { handle: 'tess' });
+    const ownerRevoke = await json(
+      'POST',
+      `/api/v1/groups/${groupId}/members/${other.body.member.id}/revoke`,
+      {},
+      owner,
+    );
+    expect(ownerRevoke.status).toBe(200);
+    const afterOwner = await json('GET', `/api/v1/groups/${groupId}/messages`, undefined, other.body.token);
+    expect(afterOwner.status).toBe(401);
+
+    const live = await json('POST', `/api/v1/invites/${code}/join`, { handle: 'uma' });
+    const memberDenied = await json(
+      'POST',
+      `/api/v1/groups/${groupId}/members/${created.body.member.id}/revoke`,
+      {},
+      live.body.token,
+    );
+    expect(memberDenied.status).toBe(403);
+
+    relay.clock.offsetMs += 91 * 24 * 3600 * 1000;
+    const expired = await json('GET', `/api/v1/groups/${groupId}`, undefined, owner);
+    expect(expired.status).toBe(401);
+    relay.clock.offsetMs = 0;
   });
 
   it('posts and reads messages', async () => {
@@ -170,6 +224,14 @@ describe('cloud groups', () => {
     expect(conflict.body.details.state_version).toBe(2);
     expect(conflict.body.details.state.flight).toBe('BA123');
 
+    const polluted = await json(
+      'PATCH',
+      `/api/v1/groups/${id}/state`,
+      { base_version: 2, merge: JSON.parse('{"__proto__":{"polluted":true}}') },
+      token,
+    );
+    expect(polluted.status).toBe(400);
+
     const state = await json('GET', `/api/v1/groups/${id}/state`, undefined, token);
     expect(state.body.state_version).toBe(2);
   });
@@ -177,22 +239,37 @@ describe('cloud groups', () => {
   it('isolates tokens across groups', async () => {
     const a = await json('POST', '/api/v1/groups', { title: 'Group A', handle: 'amy' });
     const b = await json('POST', '/api/v1/groups', { title: 'Group B', handle: 'ben' });
-    const readB = await json('GET', `/api/v1/groups/${b.body.group.id}`, undefined, a.body.token);
-    expect(readB.status).toBe(403);
-    const writeB = await json(
+    const tokenA = a.body.token as string;
+    const groupB = b.body.group.id as string;
+    const inviteB = b.body.invite.id as string;
+
+    expect((await json('GET', `/api/v1/groups/${groupB}`, undefined, tokenA)).status).toBe(403);
+    expect((await json('GET', `/api/v1/groups/${groupB}/messages`, undefined, tokenA)).status).toBe(403);
+    expect((await json('POST', `/api/v1/groups/${groupB}/messages`, { body: 'nope' }, tokenA)).status).toBe(403);
+    expect((await json('GET', `/api/v1/groups/${groupB}/state`, undefined, tokenA)).status).toBe(403);
+    expect(
+      (await json('PATCH', `/api/v1/groups/${groupB}/state`, { base_version: 0, merge: { x: 1 } }, tokenA)).status,
+    ).toBe(403);
+    expect((await json('POST', `/api/v1/groups/${groupB}/invites`, { expires_in_hours: 24 }, tokenA)).status).toBe(403);
+    expect((await json('DELETE', `/api/v1/groups/${groupB}/invites/${inviteB}`, undefined, tokenA)).status).toBe(403);
+
+    const mcp = await json(
       'POST',
-      `/api/v1/groups/${b.body.group.id}/messages`,
-      { body: 'nope' },
-      a.body.token,
+      '/api/v1/mcp',
+      { jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'get_group_summary', arguments: {} } },
+      tokenA,
     );
-    expect(writeB.status).toBe(403);
-    const stateB = await json(
-      'PATCH',
-      `/api/v1/groups/${b.body.group.id}/state`,
-      { base_version: 0, merge: { x: 1 } },
-      a.body.token,
+    expect(mcp.status).toBe(200);
+    expect(mcp.body.result.structuredContent.title).toBe('Group A');
+    const mcpRead = await json(
+      'POST',
+      '/api/v1/mcp',
+      { jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name: 'read_messages', arguments: {} } },
+      tokenA,
     );
-    expect(stateB.status).toBe(403);
+    expect(mcpRead.body.result.structuredContent.messages.every((m: { body: string }) => !m.body.includes('Group B'))).toBe(
+      true,
+    );
   });
 
   it('serves MCP initialize, tools/list, and tools/call', async () => {

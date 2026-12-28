@@ -12,6 +12,7 @@ import {
   readState,
   requireMemberScope,
   revokeInvite,
+  revokeMember,
   updateState,
 } from '../cloud/store.ts';
 import {
@@ -175,7 +176,20 @@ export function cloudApiRoutes(app: FastifyInstance, ctx: RelayContext): void {
     const member = memberOf(request);
     const groupId = parseUuid('id', request.params.id);
     requireMemberScope(member, groupId);
-    const code = parseInviteCode(request.params.code);
-    return revokeInvite(ctx.pool, member, code, ctx.now());
+    const idOrCode = request.params.code;
+    if (!/^[0-9a-f-]{36}$/i.test(idOrCode)) parseInviteCode(idOrCode);
+    return revokeInvite(ctx.pool, member, idOrCode, ctx.now());
   });
+
+  app.post<{ Params: { id: string; memberId: string } }>(
+    '/api/v1/groups/:id/members/:memberId/revoke',
+    auth,
+    async (request) => {
+      const member = memberOf(request);
+      const groupId = parseUuid('id', request.params.id);
+      requireMemberScope(member, groupId);
+      const memberId = parseUuid('memberId', request.params.memberId);
+      return revokeMember(ctx.pool, member, memberId, ctx.now());
+    },
+  );
 }

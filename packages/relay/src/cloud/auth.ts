@@ -26,6 +26,8 @@ export async function authenticateCloudMember(ctx: RelayContext, request: Fastif
   const digest = hashToken(token);
   const row = await loadMemberByTokenHash(ctx.pool, digest);
   if (!row || !digestsEqual(row.tokenHash, digest)) throw unauthorized('invalid cloud token');
+  if (row.revokedAt) throw unauthorized('cloud token revoked');
+  if (row.expiresAt.getTime() <= ctx.now().getTime()) throw unauthorized('cloud token expired');
   return { id: row.id, groupId: row.groupId, handle: row.handle, role: row.role };
 }
 

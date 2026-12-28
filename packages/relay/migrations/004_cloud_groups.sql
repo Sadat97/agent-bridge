@@ -1,7 +1,7 @@
 -- Cloud Mode: server-hosted groups for zero-local-setup collaboration.
 -- Messages and shared state are plaintext on the relay (HTTPS in transit).
 -- This is a separate trust boundary from MLS topics, which store only ciphertext.
--- Bearer tokens are stored as SHA-256 hashes; raw tokens never persist.
+-- Bearer tokens and invite codes are stored as SHA-256 hashes; raw secrets never persist.
 
 CREATE TABLE cloud_groups (
   id                 UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -20,13 +20,17 @@ CREATE TABLE cloud_members (
   handle             TEXT NOT NULL CHECK (handle ~ '^[a-z0-9][a-z0-9_-]{1,31}$'),
   role               TEXT NOT NULL CHECK (role IN ('owner', 'member')),
   token_hash         TEXT UNIQUE NOT NULL,
+  expires_at         TIMESTAMPTZ NOT NULL,
+  revoked_at         TIMESTAMPTZ,
   created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
   UNIQUE (group_id, handle)
 );
 CREATE INDEX cloud_members_group ON cloud_members (group_id);
 
 CREATE TABLE cloud_invites (
-  code                   TEXT PRIMARY KEY,
+  id                     UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  code_hash              TEXT UNIQUE NOT NULL,
+  code_prefix            TEXT NOT NULL,
   group_id               UUID NOT NULL REFERENCES cloud_groups(id) ON DELETE CASCADE,
   created_by_member_id   UUID NOT NULL REFERENCES cloud_members(id) ON DELETE CASCADE,
   max_uses               INT CHECK (max_uses IS NULL OR max_uses > 0),
