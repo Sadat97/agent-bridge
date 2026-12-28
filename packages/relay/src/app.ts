@@ -7,9 +7,11 @@ import type { Pool } from './db.ts';
 import { RelayError } from './errors.ts';
 import { Hub } from './hub.ts';
 import { registerCloudCors } from './cloud/cors.ts';
+import { parseUrlEncoded } from './cloud/oauth.ts';
 import { cloudApiRoutes } from './routes/cloud-api.ts';
 import { cloudMcpRoutes } from './routes/cloud-mcp.ts';
 import { cloudUiRoutes } from './routes/cloud-ui.ts';
+import { oauthRoutes } from './routes/oauth.ts';
 import { identityRoutes } from './routes/identity.ts';
 import { inboxRoutes } from './routes/inbox.ts';
 import { keyPackageRoutes } from './routes/key-packages.ts';
@@ -54,6 +56,14 @@ export async function buildApp(opts: BuildOptions): Promise<{ app: FastifyInstan
   // Client-to-server WebSocket frames are only acks and pings.
   await app.register(websocket, { options: { maxPayload: 4 * 1024 } });
 
+  app.addContentTypeParser('application/x-www-form-urlencoded', { parseAs: 'string' }, (_req, body, done) => {
+    try {
+      done(null, parseUrlEncoded(typeof body === 'string' ? body : ''));
+    } catch (err) {
+      done(err as Error);
+    }
+  });
+
   app.setErrorHandler((err: Error & { statusCode?: number; validation?: unknown; code?: string }, request, reply) => {
     if (err instanceof RelayError) {
       return reply
@@ -78,6 +88,7 @@ export async function buildApp(opts: BuildOptions): Promise<{ app: FastifyInstan
   registerCloudCors(app);
   landingRoutes(app, ctx);
   cloudUiRoutes(app, ctx);
+  oauthRoutes(app, ctx);
   cloudApiRoutes(app, ctx);
   cloudMcpRoutes(app, ctx);
   identityRoutes(app, ctx);
@@ -88,6 +99,8 @@ export async function buildApp(opts: BuildOptions): Promise<{ app: FastifyInstan
   wsRoutes(app, ctx);
 
   app.options('/api/v1/*', async (_request, reply) => reply.code(204).send());
+  app.options('/oauth/*', async (_request, reply) => reply.code(204).send());
+  app.options('/.well-known/*', async (_request, reply) => reply.code(204).send());
 
   return { app, ctx };
 }

@@ -27,6 +27,17 @@ export function hashInviteCode(code: string): string {
   return sha256Hex(code);
 }
 
+/** Constant-time compare of two UTF-8 strings. Length mismatch still compares. */
+export function stringsEqual(left: string, right: string): boolean {
+  const a = Buffer.from(left);
+  const b = Buffer.from(right);
+  if (a.length !== b.length) {
+    timingSafeEqual(a, a);
+    return false;
+  }
+  return timingSafeEqual(a, b);
+}
+
 export function invitePrefix(code: string): string {
   return code.slice(0, 8);
 }
