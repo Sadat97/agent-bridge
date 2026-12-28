@@ -4,6 +4,8 @@ import type { RelayContext } from '../context.ts';
 import { RelayError } from '../errors.ts';
 import { digestsEqual, hashToken, randomToken, stringsEqual } from '../cloud/crypto.ts';
 import {
+  cloudCreateLimit,
+  cloudJoinLimit,
   enforceLimit,
   oauthAuthorizeLimit,
   oauthRegisterLimit,
@@ -34,6 +36,8 @@ import {
   issueTokenPair,
   loadAuthCode,
   loadOauthClient,
+  loadRefreshToken,
+  revokeOauthFamily,
 } from '../cloud/oauth-store.ts';
 import {
   newNonce,
@@ -47,6 +51,7 @@ import {
   loadMemberById,
   loadMemberByTokenHash,
 } from '../cloud/store.ts';
+import { notifyMemberJoined } from '../cloud/webhooks.ts';
 import { parseInviteInput, requireHandle, requireTitle } from '../cloud/validate.ts';
 
 interface AuthorizeRequest {
@@ -86,7 +91,7 @@ async function readAuthorizeRequest(
   if (resourceRaw) {
     const expected = expectedResource(ctx.config.origin);
     if (normalizeResource(resourceRaw) !== expected) {
-      return { ok: false, message: 'resource does not match this MCP server' };
+      return { ok: false, message: 'invalid_target' };
     }
     resource = expected;
   }
@@ -135,6 +140,7 @@ function showAuthorize(
     }),
     nonce,
     status,
+    new URL(req.redirectUri).origin,
   );
 }
 
@@ -255,6 +261,9 @@ export function oauthRoutes(app: FastifyInstance, ctx: RelayContext): void {
     enforceLimit(oauthAuthorizeLimit, request, 'oauth-authorize');
     const parsed = await readAuthorizeRequest(ctx, queryRecord(request.query));
     if (!parsed.ok) {
+      if (parsed.message === 'invalid_target') {
+        return oauthError(reply, 400, 'invalid_target', 'resource does not match this MCP server');
+      }
       const nonce = newNonce();
       return sendOauthHtml(reply, renderAuthorizeErrorPage(nonce, parsed.message), nonce, 400);
     }
@@ -266,6 +275,9 @@ export function oauthRoutes(app: FastifyInstance, ctx: RelayContext): void {
     const body = asStringRecord(request.body);
     const parsed = await readAuthorizeRequest(ctx, body);
     if (!parsed.ok) {
+      if (parsed.message === 'invalid_target') {
+        return oauthError(reply, 400, 'invalid_target', 'resource does not match this MCP server');
+      }
       const nonce = newNonce();
       return sendOauthHtml(reply, renderAuthorizeErrorPage(nonce, parsed.message), nonce, 400);
     }
@@ -278,8 +290,26 @@ export function oauthRoutes(app: FastifyInstance, ctx: RelayContext): void {
 
     const mode = body.mode ?? '';
     const now = ctx.now();
+    if (mode === 'invite') enforceLimit(cloudJoinLimit, request, 'join');
+    if (mode === 'create') enforceLimit(cloudCreateLimit, request, 'create');
 
     try {
+      let joinedNotify:
+        | {
+            groupId: string;
+            member: { id: string; handle: string };
+            createdAt: string;
+            message: {
+              id: number;
+              sender_handle: string;
+              sender_agent: string | null;
+              kind: string;
+              body: string;
+              payload: unknown;
+              created_at: string;
+            };
+          }
+        | undefined;
       const code = await withTransaction(ctx.pool, async (db) => {
         let memberId: string;
         let groupId: string;
@@ -290,6 +320,12 @@ export function oauthRoutes(app: FastifyInstance, ctx: RelayContext): void {
           const joined = await joinInviteTx(db, origin(), invite, { handle, agentName: null }, now);
           memberId = joined.member.id;
           groupId = joined.group.id;
+          joinedNotify = {
+            groupId: joined.group.id,
+            member: joined.member,
+            createdAt: joined.member_created_at,
+            message: joined.join_message,
+          };
         } else if (mode === 'create') {
           const created = await createGroupTx(
             db,
@@ -326,6 +362,15 @@ export function oauthRoutes(app: FastifyInstance, ctx: RelayContext): void {
           now,
         });
       });
+      if (joinedNotify) {
+        notifyMemberJoined(
+          ctx,
+          joinedNotify.groupId,
+          joinedNotify.member,
+          joinedNotify.createdAt,
+          joinedNotify.message,
+        );
+      }
       return redirectWithCode(reply, parsed.value.redirectUri, code, parsed.value.state);
     } catch (err) {
       const message = err instanceof RelayError ? err.message : 'Could not authorize this connector';
@@ -398,8 +443,22 @@ export function oauthRoutes(app: FastifyInstance, ctx: RelayContext): void {
     if (grant === 'refresh_token') {
       const refresh = params.refresh_token ?? '';
       if (!refresh) return oauthError(reply, 400, 'invalid_request', 'refresh_token is required');
-      const consumed = await consumeRefreshToken(ctx.pool, hashToken(refresh), now);
+      if (params.resource) {
+        const expectedRes = expectedResource(origin());
+        if (normalizeResource(params.resource) !== expectedRes) {
+          return oauthError(reply, 400, 'invalid_target', 'resource does not match this MCP server');
+        }
+      }
+      const refreshHash = hashToken(refresh);
+      const existing = await loadRefreshToken(ctx.pool, refreshHash);
+      if (existing?.revokedAt) {
+        await revokeOauthFamily(ctx.pool, existing.clientId, existing.memberId, now);
+        return oauthError(reply, 400, 'invalid_grant', 'refresh_token is invalid');
+      }
+      const consumed = await consumeRefreshToken(ctx.pool, refreshHash, now);
       if (!consumed || consumed.clientId !== auth.clientId) {
+        const again = await loadRefreshToken(ctx.pool, refreshHash);
+        if (again?.revokedAt) await revokeOauthFamily(ctx.pool, again.clientId, again.memberId, now);
         return oauthError(reply, 400, 'invalid_grant', 'refresh_token is invalid');
       }
       const member = await loadMemberById(ctx.pool, consumed.memberId);

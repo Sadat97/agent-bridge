@@ -31,11 +31,12 @@ export function sendHtml(reply: FastifyReply, html: string, nonce: string, statu
     .send(html);
 }
 
-export function oauthCsp(nonce: string): string {
+export function oauthCsp(nonce: string, redirectOrigin?: string): string {
+  const formAction = redirectOrigin ? `form-action 'self' ${redirectOrigin}` : "form-action 'self'";
   return [
     "default-src 'none'",
     "base-uri 'none'",
-    "form-action 'self'",
+    formAction,
     "frame-ancestors 'none'",
     "img-src 'none'",
     "style-src 'unsafe-inline'",
@@ -45,7 +46,13 @@ export function oauthCsp(nonce: string): string {
   ].join('; ');
 }
 
-export function sendOauthHtml(reply: FastifyReply, html: string, nonce: string, status = 200) {
+export function sendOauthHtml(
+  reply: FastifyReply,
+  html: string,
+  nonce: string,
+  status = 200,
+  redirectOrigin?: string,
+) {
   return reply
     .code(status)
     .header('Content-Type', 'text/html; charset=utf-8')
@@ -53,7 +60,7 @@ export function sendOauthHtml(reply: FastifyReply, html: string, nonce: string, 
     .header('Referrer-Policy', 'no-referrer')
     .header('X-Frame-Options', 'DENY')
     .header('Cache-Control', 'no-store')
-    .header('Content-Security-Policy', oauthCsp(nonce))
+    .header('Content-Security-Policy', oauthCsp(nonce, redirectOrigin))
     .send(html);
 }
 
@@ -623,6 +630,7 @@ export function renderAuthorizePage(
   const scriptNonce = escapeHtml(nonce);
   const safeOrigin = escapeHtml(origin);
   const clientLabel = escapeHtml(input.clientName || input.clientId);
+  const redirectHost = escapeHtml(new URL(input.redirectUri).host);
   const hidden = [
     ['csrf', input.csrf],
     ['response_type', 'code'],
@@ -672,6 +680,7 @@ code { font-family: var(--font-mono); font-size: 0.88rem; }
   <section class="card stack">
     <h1 style="margin:0;letter-spacing:-0.03em;">Connect your AI agent</h1>
     <p class="muted" style="margin:0;"><strong>${clientLabel}</strong> wants to read, post, and collaborate in a Cloud Mode group on ${safeOrigin}. Authorize once in this browser — no domain allowlist needed.</p>
+    <p class="muted" style="margin:0;">Redirecting to: <strong>${redirectHost}</strong></p>
     <p class="muted" style="margin:0;">Connector URL: <code>${safeOrigin}/api/v1/mcp</code></p>
     <form method="post" action="/oauth/authorize" class="stack">
       ${hidden}

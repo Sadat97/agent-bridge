@@ -266,6 +266,61 @@ export async function loadAccessToken(
   };
 }
 
+export async function loadRefreshToken(
+  db: Queryable,
+  tokenHash: string,
+): Promise<{
+  tokenHash: string;
+  clientId: string;
+  memberId: string;
+  groupId: string;
+  expiresAt: Date;
+  revokedAt: Date | null;
+} | null> {
+  const { rows } = await db.query<{
+    token_hash: string;
+    client_id: string;
+    member_id: string;
+    group_id: string;
+    expires_at: Date;
+    revoked_at: Date | null;
+  }>(
+    `SELECT token_hash, client_id, member_id, group_id, expires_at, revoked_at
+       FROM oauth_refresh_tokens WHERE token_hash = $1`,
+    [tokenHash],
+  );
+  const row = rows[0];
+  if (!row) return null;
+  return {
+    tokenHash: row.token_hash,
+    clientId: row.client_id,
+    memberId: row.member_id,
+    groupId: row.group_id,
+    expiresAt: row.expires_at,
+    revokedAt: row.revoked_at,
+  };
+}
+
+export async function revokeOauthFamily(
+  db: Queryable,
+  clientId: string,
+  memberId: string,
+  now: Date,
+): Promise<void> {
+  await db.query(
+    `UPDATE oauth_refresh_tokens
+        SET revoked_at = $3
+      WHERE client_id = $1 AND member_id = $2 AND revoked_at IS NULL`,
+    [clientId, memberId, now],
+  );
+  await db.query(
+    `UPDATE oauth_access_tokens
+        SET revoked_at = $3
+      WHERE client_id = $1 AND member_id = $2 AND revoked_at IS NULL`,
+    [clientId, memberId, now],
+  );
+}
+
 export async function consumeRefreshToken(
   db: Queryable,
   tokenHash: string,

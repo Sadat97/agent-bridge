@@ -242,10 +242,12 @@ describe('OAuth 2.1 Remote MCP', () => {
     expect(page.html).toContain('Create a New Group');
     expect(page.html).toContain('Existing Group Token');
     expect(page.html).toContain(`${ORIGIN}/api/v1/mcp`);
+    expect(page.html).toContain('Redirecting to:');
+    expect(page.html).toContain('claude.ai');
     expect(page.html).not.toContain('https://fonts.');
     expect(page.csrf).toBeTruthy();
     const csp = page.res.headers.get('content-security-policy') ?? '';
-    expect(csp).toContain("form-action 'self'");
+    expect(csp).toContain("form-action 'self' https://claude.ai");
     expect(csp).toMatch(/script-src 'nonce-[^']+'/);
     expect(csp).toContain("font-src 'none'");
 
@@ -371,14 +373,33 @@ describe('OAuth 2.1 Remote MCP', () => {
       expect(reuse.status).toBe(400);
 
       const mcpRotated = await mcpCall(rotated.access_token);
-      expect(mcpRotated.status).toBe(200);
+      expect(mcpRotated.status).toBe(401);
+      const refreshAfterReuse = await fetch(relay.baseUrl + '/oauth/token', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          grant_type: 'refresh_token',
+          client_id: client.client_id,
+          refresh_token: rotated.refresh_token,
+        }),
+      });
+      expect(refreshAfterReuse.status).toBe(400);
+
+      const relink = pkce();
+      const relinkPage = await authorizeGet(client.client_id, relink.challenge);
+      const relinkPost = await authorizePost(client.client_id, relink.challenge, relinkPage.csrf, {
+        mode: 'token',
+        token: browserToken,
+      });
+      const relinkTokens = await exchange(client.client_id, codeFromRedirect(relinkPost), relink.verifier);
+      expect(relinkTokens.status).toBe(200);
 
       const members = await json('GET', `/api/v1/groups/${groupId}`, undefined, browserToken);
       const ownerMember = members.body.me.id as string;
       const revoked = await json('POST', `/api/v1/groups/${groupId}/members/${ownerMember}/revoke`, {}, browserToken);
       expect(revoked.status).toBe(200);
 
-      const afterRevoke = await mcpCall(rotated.access_token);
+      const afterRevoke = await mcpCall(relinkTokens.body.access_token);
       expect(afterRevoke.status).toBe(401);
       const browserAfter = await json('GET', `/api/v1/groups/${groupId}`, undefined, browserToken);
       expect(browserAfter.status).toBe(401);
@@ -392,6 +413,38 @@ describe('OAuth 2.1 Remote MCP', () => {
     });
     expect(res.status).toBe(405);
     expect(res.headers.get('allow')).toBe('POST');
+  });
+
+  it('rejects a mismatched resource on authorize and token', async () => {
+    const client = await registerClient();
+    const { verifier, challenge } = pkce();
+    const badAuthorize = await authorizeGet(client.client_id, challenge, {
+      resource: 'https://evil.example/mcp',
+    });
+    expect(badAuthorize.res.status).toBe(400);
+    expect(JSON.parse(badAuthorize.html).error).toBe('invalid_target');
+
+    const created = await json('POST', '/api/v1/groups', { title: 'Resource', handle: 'resuser' });
+    const page = await authorizeGet(client.client_id, challenge);
+    const posted = await authorizePost(client.client_id, challenge, page.csrf, {
+      mode: 'token',
+      token: created.body.token,
+    });
+    const code = codeFromRedirect(posted);
+    const badToken = await fetch(relay.baseUrl + '/oauth/token', {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        client_id: client.client_id,
+        code,
+        redirect_uri: REDIRECT,
+        code_verifier: verifier,
+        resource: 'https://evil.example/mcp',
+      }),
+    });
+    expect(badToken.status).toBe(400);
+    expect(((await badToken.json()) as { error: string }).error).toBe('invalid_target');
   });
 
   it('shows the connector URL on /app and /join', async () => {
