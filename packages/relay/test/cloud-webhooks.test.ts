@@ -74,6 +74,29 @@ function inviteCodeFromUrl(url: string): string {
   return url.split('/join/')[1] ?? '';
 }
 
+function headerValue(headers: IncomingMessage['headers'], name: string): string {
+  const value = headers[name];
+  expect(typeof value).toBe('string');
+  return value as string;
+}
+
+function expectWebhookSignatures(row: Received, secret: string): void {
+  const expected = createHmac('sha256', secret).update(row.raw).digest('hex');
+  expect(row.headers['x-agent-bridge-signature']).toBe(`sha256=${expected}`);
+  expect(row.headers['x-hub-signature-256']).toBe(`sha256=${expected}`);
+
+  const v1Header = headerValue(row.headers, 'x-agent-bridge-signature-v1');
+  const tMatch = /(?:^|,)t=(\d+)(?:,|$)/.exec(v1Header);
+  const v1Match = /(?:^|,)v1=([0-9a-f]{64})(?:,|$)/.exec(v1Header);
+  expect(tMatch).toBeTruthy();
+  expect(v1Match).toBeTruthy();
+  const t = tMatch![1]!;
+  const v1 = v1Match![1]!;
+  expect(v1Header).toBe(`t=${t},v1=${v1}`);
+  const expectedV1 = createHmac('sha256', secret).update(`${t}.${row.raw}`).digest('hex');
+  expect(expectedV1).toBe(v1);
+}
+
 describe('cloud webhook registration', () => {
   let relay: TestRelay;
   beforeAll(async () => {
@@ -329,8 +352,7 @@ describe('cloud webhook delivery', () => {
       expect(joinEvent.headers['x-agent-bridge-delivery']).toMatch(
         /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
       );
-      const expectedJoin = createHmac('sha256', secret).update(joinEvent.raw).digest('hex');
-      expect(joinEvent.headers['x-agent-bridge-signature']).toBe(`sha256=${expectedJoin}`);
+      expectWebhookSignatures(joinEvent, secret);
 
       const posted = await json(
         'POST',
@@ -352,8 +374,7 @@ describe('cloud webhook delivery', () => {
         payload: { city: 'Oslo' },
         created_at: posted.body.message.created_at,
       });
-      const expectedMsg = createHmac('sha256', secret).update(messageEvent.raw).digest('hex');
-      expect(messageEvent.headers['x-agent-bridge-signature']).toBe(`sha256=${expectedMsg}`);
+      expectWebhookSignatures(messageEvent, secret);
       expect(messageEvent.headers['content-type']).toMatch(/application\/json/);
 
       const patched = await json(
@@ -369,8 +390,7 @@ describe('cloud webhook delivery', () => {
       expect(stateEvent.body.data.updated_by_handle).toBe('guest');
       expect(stateEvent.body.data.summary).toBe('Chose a hotel');
       expect(stateEvent.body.data.state.hotel).toBe('Harbor');
-      const expectedState = createHmac('sha256', secret).update(stateEvent.raw).digest('hex');
-      expect(stateEvent.headers['x-agent-bridge-signature']).toBe(`sha256=${expectedState}`);
+      expectWebhookSignatures(stateEvent, secret);
 
       const status = await json('GET', `/api/v1/groups/${groupId}/webhook`, undefined, owner);
       expect(status.body.last_delivered_at).toBeTruthy();
