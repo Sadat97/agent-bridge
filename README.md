@@ -64,7 +64,7 @@ Repository secrets:
 - `VPS_SSH_PORT` — optional SSH port. Defaults to `22`.
 - `VPS_KNOWN_HOSTS` — pinned host keys. Generate with `ssh-keyscan -p <port> -H <host>` and store the output.
 
-The VPS compose file should set `image: ${RELAY_IMAGE}` and `TRUST_PROXY` to the Caddy network CIDR (production uses `172.18.0.0/16`) so rate limits see the real client IP. The relay applies pending migrations on container boot. Each deploy exports `RELAY_IMAGE=ghcr.io/sadat97/agent-bridge-relay:sha-<shortsha>`, pulls that tag, and checks that `https://relay.saddev.tech/healthz` returns 200 and that the `agent-bridge-relay` container is running that image.
+The VPS compose file should set `image: ${RELAY_IMAGE}` and `TRUST_PROXY` to the Caddy network CIDR (production uses `172.18.0.0/16`) so rate limits see the real client IP. The relay applies pending migrations on container boot. Each deploy exports `RELAY_IMAGE=ghcr.io/sadat97/agent-bridge-relay:sha-<shortsha>`, pulls that tag, and checks that `https://relay.saddev.tech/healthz` returns 200 and that the `agent-bridge-relay` container is running that image. Before changing anything, it backs up the database to `/root/backups/agent-bridge` on the VPS (newest 14 kept) and stops if that fails. It also saves `RELAY_IMAGE` in the VPS `.env`, so a manual `docker compose up -d` keeps the deployed version.
 
 ## Milestones
 

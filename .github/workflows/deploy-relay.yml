@@ -193,6 +193,7 @@ jobs:
           cleanup_remote() {
             docker logout ghcr.io >/dev/null 2>&1 || true
             rm -f /tmp/agent-bridge-deploy-relay.sh
+            rm -f "${backup:-/nonexistent}.partial"
           }
           trap cleanup_remote EXIT
 
@@ -201,6 +202,35 @@ jobs:
           cd /opt/apps/agent-bridge
           export RELAY_IMAGE
           docker pull "$RELAY_IMAGE"
+
+          # Back up the database before anything changes: the relay migrates it on
+          # boot. A failed or unreadable backup aborts the deploy.
+          backup_dir=/root/backups/agent-bridge
+          install -d -m 700 "$backup_dir"
+          backup="${backup_dir}/auto-$(date -u +%Y%m%dT%H%M%SZ).dump"
+          (
+            umask 077
+            docker compose exec -T agent-bridge-db sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' \
+              < /dev/null > "${backup}.partial"
+          )
+          backup_toc="$(docker compose exec -T agent-bridge-db pg_restore --list < "${backup}.partial")"
+          if ! grep -q ' TABLE DATA ' <<< "$backup_toc"; then
+            echo "Database backup is incomplete; refusing to deploy." >&2
+            exit 1
+          fi
+          mv "${backup}.partial" "$backup"
+          echo "Database backed up to ${backup}."
+
+          # Keep the newest 14 automatic backups. Manual ones have no auto- prefix.
+          find "$backup_dir" -maxdepth 1 -type f -name 'auto-*.dump' | sort -r | tail -n +15 | xargs -r rm -f --
+
+          # Save the tag so a manual `docker compose up -d` keeps this version.
+          if grep -q '^RELAY_IMAGE=' .env; then
+            sed -i "s|^RELAY_IMAGE=.*|RELAY_IMAGE=${RELAY_IMAGE}|" .env
+          else
+            printf '\nRELAY_IMAGE=%s\n' "$RELAY_IMAGE" >> .env
+          fi
+
           docker compose pull
           docker logout ghcr.io
           docker compose up -d
